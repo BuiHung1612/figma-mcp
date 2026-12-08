@@ -257,37 +257,4 @@ test('index sync travels from plugin through UI to bridge and returns a matching
   assert.equal(acks[0].pageId, 'new-page');
   assert.equal(acks[0].success, true);
   assert.equal(ui.reindexBtn.disabled, false);
-
-  const { benchmarkTargets } = await import('./bench-workloads.mjs');
-  page.type = 'PAGE';
-  const frame = page.children[0];
-  frame.parent = page;
-  frame.children = Array.from({ length: 600 }, (_, i) => ({ id: `bench:${i}`, type: 'TEXT',
-    name: `Child ${i}`, characters: `Text ${i}`, parent: frame, width: 10, height: 10 }));
-  let exported = 0;
-  frame.exportAsync = async () => { exported++; return new Uint8Array([1, 2, 3]); };
-  runtime.figma.currentPage = page;
-  runtime.figma.getNodeByIdAsync = async id => id === frame.id ? frame : null;
-  const operations = [];
-  ui.READ_OPS = ['read_nodes', 'index_scan', 'export_image'];
-  ui.dispatchToMain = async req => {
-    if (!req.operation) return;
-    operations.push(req.operation);
-    try {
-      const data = await runtime.handlers[req.operation](req.params);
-      ui.ws.send(JSON.stringify({ id: req.id, sessionId: ui.sessionId, success: true, data }));
-    } catch (error) {
-      ui.ws.send(JSON.stringify({ id: req.id, sessionId: ui.sessionId, success: false, error: error.message }));
-    }
-  };
-  const measurements = await benchmarkTargets(base, [{ sessionId: ui.sessionId, nodeId: frame.id }], 1);
-  const workloads = measurements.targets[0].workloads;
-  assert.equal(workloads.readFrame.samples[0].nodes, 601);
-  assert.equal(workloads.readFrame.samples[0].pages, 2);
-  assert.equal(workloads.readFrame.samples[0].complete, true);
-  assert.equal(workloads.indexFrame.samples[0].complete, true);
-  assert.equal(workloads.exportPng.samples[0].imageBytes, 3);
-  assert.equal(exported, 1);
-  assert.deepEqual(operations, ['read_nodes', 'read_nodes', 'index_scan', 'export_image']);
-
 });

@@ -1,6 +1,6 @@
 # 🗺️ Figma Rust MCP Roadmap
 
-> Current release: **v10.0.0**. Shipped detail lives in [CHANGELOG.md](CHANGELOG.md); this file only tracks what is next.
+> Current release: **v10.1.0**. Shipped detail lives in [CHANGELOG.md](CHANGELOG.md); this file only tracks what is next.
 
 ---
 
@@ -17,11 +17,6 @@
 
 - [ ] **Code-to-Figma live preview (`figma_preview_code`)** — render a generated React/HTML/Tailwind snippet into a temporary `[AI Preview]` frame for visual review before commit.
 - [ ] **Multi-file design system sync** — cross-file libraries and shared variable collections across open tabs.
-
-## 📏 Performance claims
-
-Numbers in docs come from `npm run bench` or the plugin **Bench** tab, never estimates.
-See the Benchmarks section of the [README](README.md#-benchmarks).
 
 ## 🏷️ Release policy
 

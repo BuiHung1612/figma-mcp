@@ -315,10 +315,21 @@ async fn handle_tool_call_inner(bridge: BridgeHandle, params: Option<Value>) -> 
                 Ok(target) => target,
                 Err(error) => return ToolResult::error(error),
             };
-            tool_guard = match tokio::time::timeout(std::time::Duration::from_secs(120), lock.lock_owned()).await {
-                Ok(guard) => Some(guard),
-                Err(_) => return ToolResult::error("Figma tab is busy; retry this task later"),
+            let busy = std::time::Duration::from_secs(120);
+            // Pure reads share the tab; writes, tasks and viewport-moving exports stay exclusive.
+            let shared = match call_params.name.as_str() {
+                // Names here are the internal ones `route` produced.
+                "figma_read" => !matches!(args["operation"].as_str(), Some("screenshot" | "export_image" | "export_svg")),
+                "figma_index" => args["operation"].as_str() != Some("refresh"),
+                "figma_inspect_node" | "figma_rules" | "figma_get_tokens" | "figma_verify_ui" | "figma_to_code" | "figma_match_components" => true,
+                _ => false,
             };
+            tool_guard = if shared {
+                tokio::time::timeout(busy, lock.read_owned()).await.ok().map(|g| Box::new(g) as Box<dyn std::any::Any + Send>)
+            } else {
+                tokio::time::timeout(busy, lock.write_owned()).await.ok().map(|g| Box::new(g) as Box<dyn std::any::Any + Send>)
+            };
+            if tool_guard.is_none() { return ToolResult::error("Figma tab is busy; retry this task later"); }
             if let Some(task) = &task {
                 if !state.inner.lock().await.tasks.contains_key(&task.task_id) { return ToolResult::error("Task was released while waiting"); }
                 if args.get("nodeId").is_none() && args.get("nodeName").is_none() { args["nodeId"] = json!(task.frame_id); }

@@ -1,4 +1,3 @@
-pub mod bench;
 pub mod http;
 pub mod index;
 pub mod proxy;
@@ -207,7 +206,6 @@ async fn bind_bridge_server(port: u16) -> Result<BridgeState, String> {
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => return Err(format!("[::1]:{port} is in use")),
         Err(_) => None, // IPv6 unavailable on this machine
     };
-    bench::mark_ready();
     let mut state = BridgeState::new(port);
     // Tests must not read or overwrite the user's real usage file.
     if let Some(dir) = server::app_dir().filter(|_| !cfg!(test)) {

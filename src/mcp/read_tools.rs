@@ -37,6 +37,29 @@ pub(super) async fn figma_read(bridge: BridgeHandle, args: Value) -> ToolResult 
         None => return ToolResult::error("'operation' is required"),
     };
 
+    // Calls the handler directly, never through the tab lock: re-taking a shared lock under a
+    // queued writer would deadlock. Exports and refresh move the viewport, so they stay out.
+    if raw_operation == "batch" {
+        let Some(items) = args["operations"].as_array().filter(|a| (1..=10).contains(&a.len())) else {
+            return ToolResult::error("batch needs 'operations': 1-10 figma_read argument objects");
+        };
+        if let Some(bad) = items.iter().find_map(|i| i["operation"].as_str().filter(|o| matches!(*o, "batch" | "screenshot" | "export_image" | "export_svg" | "refresh" | "export_icons"))) {
+            return ToolResult::error(format!("'{bad}' cannot run inside a batch; call it on its own"));
+        }
+        let runs = items.iter().map(|item| {
+            let mut item = item.clone();
+            for key in ["sessionId", "taskId"] { if item.get(key).is_none() && args.get(key).is_some() { item[key] = args[key].clone(); } }
+            let bridge = bridge.clone();
+            async move {
+                let operation = item["operation"].clone();
+                let result = Box::pin(figma_read(bridge, item)).await;
+                let text = result.content.iter().filter_map(|c| c.text.as_deref()).collect::<Vec<_>>().join("\n");
+                json!({"operation": operation, "ok": result.is_error != Some(true), "result": text})
+            }
+        });
+        return ToolResult::text(json!({"results": futures_util::future::join_all(runs).await}).to_string());
+    }
+
     if raw_operation == "get_spec" {
         return super::spec::get_spec(bridge, args).await;
     }

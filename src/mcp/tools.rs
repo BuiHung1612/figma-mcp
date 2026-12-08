@@ -19,7 +19,7 @@ pub fn get_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "figma_read".to_string(),
-            description: "READ anything from Figma. Nodes: get_selection, read_nodes, inspect_node (one node: CSS, layout, tokens, typography; defaults to selection), get_spec, scan_design, get_css. Search (in-memory index): search_nodes, search_components, search_styles, search_variables, subtree, typography, index_status, refresh. Design system: rules (markdown rule sheet of tokens, text styles and components), get_styles, get_variables, get_tokens, get_local_components, get_component_map. Export: screenshot, export_image (png/jpg), export_svg — pass outputPath to save to disk.".to_string(),
+            description: "READ anything from Figma. Nodes: get_selection, read_nodes, inspect_node (one node: CSS, layout, tokens, typography; defaults to selection), get_spec, scan_design, get_css. Search (in-memory index): search_nodes, search_components, search_styles, search_variables, subtree, typography, index_status, refresh. Design system: rules (markdown rule sheet of tokens, text styles and components), get_styles, get_variables, get_tokens, get_local_components, get_component_map. Export: screenshot, export_image (png/jpg), export_svg — pass outputPath to save to disk. get_spec results include a MUST-CHECK list of icons, shadows and font weights: analyse every item, never skip small UI.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -29,7 +29,7 @@ pub fn get_tools() -> Vec<ToolDefinition> {
                             "get_selection", "read_nodes", "inspect_node", "get_spec", "get_page_nodes", "scan_design", "get_css",
                             "search_nodes", "search_components", "search_styles", "search_variables", "subtree", "typography", "index_status", "refresh",
                             "rules", "get_styles", "get_variables", "get_tokens", "get_local_components", "get_component_map", "get_unmapped_components", "get_viewport",
-                            "screenshot", "export_image", "export_svg"
+                            "screenshot", "export_image", "export_svg", "batch"
                         ],
                         "description": "read_nodes returns flat nodes {schemaVersion, nodes, nextCursor, complete}; instances stay opaque unless expandInstances.",
                     },
@@ -54,6 +54,8 @@ pub fn get_tools() -> Vec<ToolDefinition> {
                     "includeComponents": { "type": "boolean", "description": "refresh: also index the component catalogue." },
                     "format": { "type": "string", "enum": ["png", "jpg"], "description": "export_image format (default png)." },
                     "scale": { "type": "number", "description": "screenshot (default 1) / export_image (default 2) scale." },
+                    "operations": { "type": "array", "maxItems": 10, "items": {"type": "object"}, "description": "operation=batch: up to 10 figma_read argument objects (no exports/refresh) run in parallel in one call; returns {results:[{operation, ok, result}]}." },
+                    "zoomIcons": { "type": "boolean", "description": "get_spec mode=outline: also save 4x PNG crops of up to 12 icons and list their paths." },
                     "withAnnotations": { "type": "boolean", "description": "screenshot: numbered bounding-box overlays." },
                     "outputPath": { "type": "string", "description": "Save exports or the full get_spec scope to this file; returns the path. Absolute path." },
                     "sessionId": { "type": "string", "description": "Target a specific Figma file/tab when multiple are connected. Omit to auto-select." }
@@ -173,7 +175,7 @@ pub fn get_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "figma_verify_ui".to_string(),
-            description: "Validate and compare actual rendered HTML/React UI styles and layout against Figma design specifications. Checks dimensions, padding, flex gap, colors, border-radius, and typography, returning an exact match percentage, specific discrepancies, and actionable CSS/Tailwind fixes.".to_string(),
+            description: "Validate and compare actual rendered HTML/React UI styles and layout against Figma design specifications. Checks dimensions, padding, flex gap, colors, border-radius, box-shadow, font weight and typography (pass box-shadow in computedStyles), and lists Figma texts, icons and shadows missing from the render. Call with `selector` only to get a page script that measures everything; then pass its computedStyles and rendered back. returning an exact match percentage, specific discrepancies, and actionable CSS/Tailwind fixes.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -188,6 +190,10 @@ pub fn get_tools() -> Vec<ToolDefinition> {
                     "computedStyles": {
                         "type": "object",
                         "description": "Computed CSS from the browser: font-size in px, font-weight numeric, font-family, plus layout/paint properties. For mixed text provide segments as an ordered array of CSS objects matching the Figma segments. Typography is checked per node/run without rounding to standard sizes."
+                    },
+                    "rendered": {
+                        "type": "object",
+                        "description": "{texts:[string], iconCount:number, shadowCount:number} measured in the page (measureSnippet output); enables the missing_in_render report."
                     },
                     "url": {
                         "type": "string",

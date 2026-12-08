@@ -1007,7 +1007,7 @@ impl BridgeState {
     }
 
     pub async fn tool_target(&self, target: Option<&str>, task_id: Option<&str>, allow_disconnected: bool)
-        -> Result<(String, Arc<Mutex<()>>, Option<TaskBinding>), String> {
+        -> Result<(String, Arc<tokio::sync::RwLock<()>>, Option<TaskBinding>), String> {
         let inner = self.inner.lock().await;
         let task = match task_id {
             Some(id) => Some(inner.tasks.get(id).cloned().ok_or_else(|| format!("Unknown taskId '{id}'. Start a task with figma_status task=start."))?),

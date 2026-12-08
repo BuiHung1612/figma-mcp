@@ -79,6 +79,9 @@ pub struct VerificationReport {
     pub layout_discrepancies: Vec<LayoutMetric>,
     pub style_discrepancies: Vec<LayoutMetric>,
     pub actionable_fixes: Vec<String>,
+    /// Figma content the rendered UI lacks entirely (texts, icons, shadows).
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub missing_in_render: Vec<String>,
     pub visual_summary: String,
 }
 
@@ -93,9 +96,54 @@ impl VerificationReport {
             layout_discrepancies: Vec::new(),
             style_discrepancies: Vec::new(),
             actionable_fixes: Vec::new(),
+            missing_in_render: Vec::new(),
             visual_summary: String::new(),
         }
     }
+}
+
+/// One CSS box-shadow layer: (inset, [x, y, blur, spread], colour). Order-insensitive parts
+/// (colour before/after lengths) are normalised so Figma's and the browser's strings compare.
+fn shadow_layers(css: &str) -> Option<Vec<(bool, [f64; 4], crate::mcp::color::Rgba)>> {
+    static COLOR: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let color = COLOR.get_or_init(|| regex::Regex::new(r"(?i)(rgba?|hsla?)\([^)]*\)|#[0-9a-f]{3,8}").unwrap());
+    let (mut layers, mut depth, mut start) = (Vec::new(), 0, 0);
+    for (i, c) in css.char_indices() {
+        match c { '(' => depth += 1, ')' => depth -= 1, ',' if depth == 0 => { layers.push(&css[start..i]); start = i + 1; } _ => {} }
+    }
+    layers.push(&css[start..]);
+    layers.into_iter().filter(|l| !l.trim().is_empty() && l.trim() != "none").map(|layer| {
+        let found = color.find(layer)?;
+        let rest = format!("{} {}", &layer[..found.start()], &layer[found.end()..]);
+        let nums: Vec<f64> = rest.split_whitespace().filter(|t| *t != "inset").map(|t| px(&Value::from(t))).collect::<Option<_>>()?;
+        if !(2..=4).contains(&nums.len()) { return None; }
+        let mut l = [0.0; 4];
+        l[..nums.len()].copy_from_slice(&nums);
+        Some((rest.contains("inset"), l, crate::mcp::color::Rgba::parse(&Value::from(found.as_str())).ok()?))
+    }).collect()
+}
+
+/// What the Figma subtree has that the rendered page lacks. `rendered` is
+/// `{texts:[..], iconCount, shadowCount}` as produced by the measure snippet.
+pub fn missing_in_render(figma_nodes: &Value, rendered: &Value) -> Vec<String> {
+    let norm = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let page: Vec<String> = rendered["texts"].as_array().into_iter().flatten().filter_map(Value::as_str).map(norm).collect();
+    let page_all = page.join(" ");
+    let mut gaps = Vec::new();
+    for n in figma_nodes["nodes"].as_array().into_iter().flatten().filter(|n| n["type"] == "TEXT") {
+        let runs = n["content"].as_str().into_iter().map(norm).filter(|t| !t.is_empty());
+        for text in runs {
+            if !page.contains(&text) && !page_all.contains(&text) {
+                gaps.push(format!("Text missing in render: \"{}\" (node {})", text, n["id"].as_str().unwrap_or("?")));
+            }
+        }
+    }
+    let d = crate::mcp::outline::details(figma_nodes);
+    for (label, expected, key) in [("icons", d.icons.len(), "iconCount"), ("shadows", d.shadows.len(), "shadowCount")] {
+        let actual = rendered[key].as_u64().unwrap_or(0) as usize;
+        if actual < expected { gaps.push(format!("Rendered {label}: {actual}, Figma has {expected}; {} missing", expected - actual)); }
+    }
+    gaps
 }
 
 /// Helper function to compare computed CSS values with Figma properties
@@ -286,6 +334,26 @@ pub fn compare_design_metrics(
         }
     }
 
+    // 6b. Shadows (small elevation details are the most commonly dropped)
+    let expected_shadow = figma_spec.get("effects").and_then(Value::as_array)
+        .and_then(|e| crate::mcp::tokens::effect_css(e).ok()).and_then(|mut m| m.remove("box-shadow"))
+        .or_else(|| ["boxShadow", "effectCss"].iter().find_map(|k| figma_spec.get(*k).and_then(Value::as_str)).map(str::to_owned))
+        .or_else(|| css.get("box-shadow").and_then(Value::as_str).map(str::to_owned));
+    if let Some(expected) = expected_shadow.filter(|e| !e.is_empty()) {
+        total_checks += 1;
+        let actual = computed_styles.get("box-shadow").or_else(|| computed_styles.get("boxShadow")).cloned();
+        let matched = match (shadow_layers(&expected), actual.as_deref().and_then(shadow_layers)) {
+            (Some(e), Some(a)) => e.len() == a.len() && e.iter().zip(&a).all(|(e, a)|
+                e.0 == a.0 && e.1.iter().zip(a.1).all(|(x, y)| (x - y).abs() <= 1.0) && e.2.matches(a.2)),
+            _ => false,
+        };
+        if matched { matched_checks += 1; } else {
+            fixes.push(format!("Set box-shadow: `{expected}` (do not drop or approximate the shadow)"));
+            style_metrics.push(LayoutMetric { name: "boxShadow".into(), figma_value: Some(expected),
+                actual_value: actual, is_matched: false, difference: Some("Shadow missing or differs".into()) });
+        }
+    }
+
     // 7. Typography Text Transform (uppercase, lowercase, capitalize)
     let figma_text_transform = figma_spec.get("textTransform")
         .and_then(|v| v.as_str())
@@ -434,6 +502,31 @@ mod tests {
         let expected = solid_fill(text).unwrap();
         let (_, style, _, _) = compare_design_metrics(text, &HashMap::from([("color".into(), expected)]));
         assert!(!style.iter().any(|m| m.name == "color"), "{style:?}");
+    }
+
+    #[test]
+    fn shadows_are_compared_per_layer_and_missing_ones_fail() {
+        let spec = json!({"effects":[{"type":"DROP_SHADOW","color":"#00000040","offset":{"x":0,"y":4},"radius":8,"spread":0}]});
+        let good = HashMap::from([("box-shadow".into(), "rgba(0, 0, 0, 0.25) 0px 4px 8px 0px".into())]);
+        assert_eq!(compare_design_metrics(&spec, &good).3, 100.0);
+        let bad = HashMap::from([("box-shadow".into(), "rgba(0, 0, 0, 0.25) 0px 2px 8px 0px".into())]);
+        assert!(compare_design_metrics(&spec, &bad).1.iter().any(|d| d.name == "boxShadow"));
+        let none = HashMap::from([("box-shadow".into(), "none".into())]);
+        assert!(compare_design_metrics(&spec, &none).1.iter().any(|d| d.name == "boxShadow"));
+    }
+
+    #[test]
+    fn missing_texts_icons_and_shadows_are_reported() {
+        let nodes = json!({"nodes":[
+            {"id":"c","type":"FRAME","name":"Card","effects":[{"type":"DROP_SHADOW","color":"#000000","offset":{"x":0,"y":2},"radius":4}]},
+            {"id":"t1","parentId":"c","type":"TEXT","content":"Buy  now"},
+            {"id":"t2","parentId":"c","type":"TEXT","content":"Sale"},
+            {"id":"i","parentId":"c","type":"INSTANCE","name":"Cart"},{"id":"v","parentId":"i","type":"VECTOR"},
+        ]});
+        let gaps = missing_in_render(&nodes, &json!({"texts":["buy now"],"iconCount":0,"shadowCount":0}));
+        assert!(gaps.iter().any(|g| g.contains("\"sale\"")) && !gaps.iter().any(|g| g.contains("buy now")), "{gaps:?}");
+        assert!(gaps.iter().any(|g| g.starts_with("Rendered icons: 0")) && gaps.iter().any(|g| g.starts_with("Rendered shadows: 0")), "{gaps:?}");
+        assert!(missing_in_render(&nodes, &json!({"texts":["Buy now","Sale"],"iconCount":1,"shadowCount":1})).is_empty());
     }
 
     #[test]

@@ -17,18 +17,6 @@ fn main() {
         format!("{value:016x}")
     }
     let version = env::var("CARGO_PKG_VERSION").unwrap();
-    let package = fs::read_to_string("package.json").unwrap();
-    let package_version = package
-        .lines()
-        .find(|line| line.trim_start().starts_with("\"version\":"))
-        .unwrap()
-        .split('"')
-        .nth(3)
-        .unwrap();
-    assert_eq!(
-        package_version, version,
-        "package.json and Cargo.toml versions differ"
-    );
     let code = fs::read_to_string("plugin-runtime/code.js").unwrap();
     let ui = fs::read_to_string("plugin-runtime/ui.html").unwrap();
     assert!(

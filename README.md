@@ -9,7 +9,7 @@ Enables AI agents (Google Antigravity, Claude Code, Cursor, Windsurf, VS Code, Z
 ## ⚡ Highlights
 
 - **Lossless Rust Tree Compression**: Node reads are compact by default: identical style bundles are shared and values every layer carries are stored once, only when the JSON gets smaller. Node IDs, hierarchy, text, geometry and state differences stay inline; `detail: "full"` returns the raw payload.
-- **Pure Rust Native Performance**: Single native binary, no runtime or GC. Measure it on your machine with `npm run bench` or the plugin's **Bench** tab (see [Benchmarks](#-benchmarks)).
+- **Pure Rust Native Performance**: Single native binary, no runtime or GC.
 - **Scoped In-Memory Index (`figma_read` search)**: Indexes page roots first and loads frame descendants on demand. Search reports the indexed scope and completeness.
 - **Binary IPC & Chunk Streaming**: Powered by **MessagePack** (`rmp-serde`) and progressive subtree chunking for instant transfers of massive design files.
 - **Revisioned Updates**: Property patches update affected nodes; revision gaps trigger a fresh snapshot.
@@ -379,52 +379,6 @@ Structural additions mark coverage incomplete until the scope is reread.
 Revision gaps request resynchronization. Page switches rebuild the shallow
 index without preloading every page. Exact-read caching evicts one least
 recently used entry when its 64-entry capacity is reached.
-
-## 📏 Benchmarks
-
-`npm run bench` builds the release binary and prints a JSON report from a fresh
-server: cold start, process startup, server RAM and MCP dispatch latency. A fresh
-server has no Figma session, so plugin and index measurements are explicitly
-skipped.
-
-To measure real work, connect the Figma plugin and use the existing server:
-
-```bash
-# Server report, including its current index and plugin round trip
-node scripts/bench.mjs --url http://127.0.0.1:41730
-
-# Read all descendants of a frame, index that frame, and export it as a 1x PNG
-node scripts/bench.mjs --url http://127.0.0.1:41730 \
-  --target 'SESSION_ID=FRAME_ID' --samples 3 > benchmark.json
-
-# Run the same workloads concurrently on two tabs
-node scripts/bench.mjs --url http://127.0.0.1:41730 \
-  --target 'FIRST_SESSION=FIRST_FRAME' --target 'SECOND_SESSION=SECOND_FRAME'
-```
-
-Find session IDs at `GET /sessions` and frame IDs in the plugin selection card.
-Use one frame per session and 1–10 samples per workload. Workloads read Figma
-content; they do not modify canvas nodes. Indexing updates the bridge's cache,
-and PNG export may briefly move the viewport before restoring it.
-
-| Measurement | What it includes |
-|---|---|
-| MCP `tools/list` | 200 in-process dispatches, p50/p95 |
-| Index search | 200 searches over the current index, when available |
-| Plugin round trip | 10 `get_viewport` calls, when connected |
-| Frame read | All paginated `read_nodes` responses, node/page counts and JSON bytes |
-| Frame index | Plugin scan and response time; bridge commit acknowledgement is separate |
-| PNG export | Figma export, transfer and decoded image bytes |
-| Concurrent tabs | Workloads run sequentially per tab and concurrently across tabs |
-| RAM | Server RSS before/after workloads, not peak RAM or Figma's memory |
-
-Reports contain each sample plus p50/p95/max. Reads use the normal cache, so the
-samples are not guaranteed cold reads. Truncated reads remain marked incomplete;
-failed workloads retain their error and the CLI exits with status 1. Real Figma
-results depend on your file; simulated integration tests only verify the path.
-
-The plugin's existing **Bench** tab retains the basic `POST /benchmark` report.
-Use the CLI for the heavier frame and concurrent-tab workloads.
 
 ## 💻 Development & Testing
 

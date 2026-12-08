@@ -17,9 +17,8 @@ struct Tree<'a> {
     memo: RefCell<HashMap<String, String>>,
 }
 
-pub fn render(data: &Value) -> String {
-    let empty = Vec::new();
-    let list = data["nodes"].as_array().unwrap_or(&empty);
+fn build(data: &Value) -> (Tree<'_>, Vec<&str>) {
+    let list = data["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut tree = Tree { nodes: HashMap::new(), children: HashMap::new(), names: &data["names"], seen: RefCell::default(), memo: RefCell::default() };
     let mut roots = Vec::new();
     for node in list {
@@ -34,9 +33,51 @@ pub fn render(data: &Value) -> String {
             None => roots.push(id),
         }
     }
+    (tree, roots)
+}
+
+pub fn render(data: &Value) -> String {
+    let (tree, roots) = build(data);
     let mut out = String::new();
     for root in roots { tree.write(root, 0, &mut out); }
     out
+}
+
+/// Small details agents skip, with ids so each can be zoomed or re-read: (id, name, value).
+pub struct Details { pub icons: Vec<(String, String, String)>, pub shadows: Vec<(String, String, String)> }
+
+pub fn details(data: &Value) -> Details {
+    let (tree, _) = build(data);
+    let (mut icons, mut shadows) = (Vec::new(), Vec::new());
+    for node in data["nodes"].as_array().into_iter().flatten() {
+        let Some(id) = node["id"].as_str() else { continue };
+        let (ty, name) = (node["type"].as_str().unwrap_or(""), node["name"].as_str().unwrap_or(""));
+        let nested = node["parentId"].as_str().is_some_and(|p| tree.nodes.contains_key(p) && tree.only_shapes(p));
+        if ty != "TEXT" && !SHAPES.contains(&ty) && !nested && tree.only_shapes(id) {
+            icons.push((id.to_string(), name.to_string(), size(node)));
+        }
+        let effects: Vec<Value> = node["effects"].as_array().into_iter().flatten()
+            .filter(|e| e["type"].as_str().is_some_and(|t| t.ends_with("SHADOW"))).cloned().collect();
+        if let Some(css) = super::tokens::effect_css(&effects).ok().and_then(|mut m| m.remove("box-shadow")) {
+            shadows.push((id.to_string(), name.to_string(), css));
+        }
+    }
+    Details { icons, shadows }
+}
+
+/// Counted from the data so the agent gets a concrete list (with ids) to resolve instead of a generic reminder.
+pub fn must_check(data: &Value) -> String {
+    let mut weights = std::collections::BTreeMap::<&str, usize>::new();
+    for n in data["nodes"].as_array().into_iter().flatten().filter(|n| n["type"] == "TEXT") {
+        let runs = if n["mixed"] == true { n["segments"].as_array().map(Vec::as_slice).unwrap_or_default() } else { std::slice::from_ref(n) };
+        for r in runs { *weights.entry(r["fontWeight"].as_str().unwrap_or("?")).or_default() += 1; }
+    }
+    let d = details(data);
+    let list = |items: &[(String, String, String)]| items.iter().take(30).map(|(id, name, v)| format!("{name} {v} id={id}")).collect::<Vec<_>>().join("; ");
+    let weights: Vec<String> = weights.iter().map(|(w, c)| format!("{w}x{c}")).collect();
+    format!("# MUST-CHECK (small UI is where output goes wrong): icons={} shadows={} fontWeights=[{}]\n# icons: {}\n# shadows: {}\n\
+        # Reread every icon (export the real SVG, never a lookalike; zoomIcons:true saves 4x crops), every shadow (values above are exact) and every TEXT font/weight, then confirm each against the screenshot before coding. Too small to judge: export_image that id at scale 4.\n",
+        d.icons.len(), d.shadows.len(), weights.join(", "), list(&d.icons), list(&d.shadows))
 }
 
 impl Tree<'_> {
@@ -330,6 +371,21 @@ FRAME 'Screen' 402x874 col gap12(spacing/16) pad12,16,16,16 bg #ffffff
     FRAME 'Card' 370x83 = same layout as earlier: \"GHK-Cu\"
     FRAME 'Card' 370x83 = same layout as earlier
 ");
+    }
+
+    #[test]
+    fn must_check_lists_icons_shadows_and_weights_with_ids() {
+        let data = json!({"nodes":[
+            {"id":"a","type":"TEXT","fontWeight":"Bold"},
+            {"id":"b","type":"TEXT","mixed":true,"segments":[{"fontWeight":"Bold"},{"fontWeight":"Regular"}]},
+            {"id":"c","type":"FRAME","name":"Card","effects":[{"type":"DROP_SHADOW","color":"#00000040","offset":{"x":0,"y":4},"radius":8}]},
+            {"id":"i","parentId":"c","type":"INSTANCE","name":"Search","width":24,"height":24},
+            {"id":"v","parentId":"i","type":"VECTOR","name":"V"},
+            {"id":"t","parentId":"c","type":"TEXT","fontWeight":"Bold"},
+        ]});
+        let out = must_check(&data);
+        assert!(out.contains("icons=1 shadows=1 fontWeights=[Boldx3, Regularx1]"), "{out}");
+        assert!(out.contains("Search 24x24 id=i") && out.contains("Card 0px 4px 8px 0px") && out.contains("id=c"), "{out}");
     }
 
     #[test]

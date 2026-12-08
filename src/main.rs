@@ -226,7 +226,6 @@ fn start_background() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    bridge::bench::mark_process_start();
     // Internal: executes one figma_write script for the daemon (see executor::spawn_worker).
     if std::env::args().nth(1).as_deref() == Some("--script-worker") {
         HEAP_LIMIT.store(HEAP_USED.load(std::sync::atomic::Ordering::Relaxed) + executor::WORKER_MEMORY_BYTES, std::sync::atomic::Ordering::Relaxed);

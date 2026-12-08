@@ -144,6 +144,22 @@ fn merge_barrel(mut barrel: String, lines: &[String]) -> String {
     barrel
 }
 
+/// Page script returning exactly the shapes figma_verify_ui consumes.
+fn measure_snippet(selector: &str) -> String {
+    format!(r#"(() => {{
+  const el = document.querySelector({sel});
+  if (!el) return {{ error: "selector not found" }};
+  const keys = ["width","height","padding","gap","border-radius","font-size","font-weight","font-family","color","background-color","box-shadow","text-transform"];
+  const cs = getComputedStyle(el);
+  const computedStyles = Object.fromEntries(keys.map(k => [k, cs.getPropertyValue(k)]));
+  const all = [el, ...el.querySelectorAll("*")];
+  const texts = all.filter(n => n.children.length === 0 && n.textContent.trim()).map(n => n.textContent.trim());
+  const iconCount = el.querySelectorAll("svg, img, [class*=icon]").length;
+  const shadowCount = all.filter(n => {{ const s = getComputedStyle(n).boxShadow; return s && s !== "none"; }}).length;
+  return {{ computedStyles, rendered: {{ texts, iconCount, shadowCount }} }};
+}})()"#, sel = json!(selector))
+}
+
 pub(super) async fn figma_verify_ui(bridge: BridgeHandle, args: Value) -> ToolResult {
     let session_id = args.get("sessionId").and_then(|v| v.as_str());
     let node_id = args.get("nodeId").and_then(|v| v.as_str());
@@ -220,6 +236,17 @@ pub(super) async fn figma_verify_ui(bridge: BridgeHandle, args: Value) -> ToolRe
         None => return ToolResult::error("Could not resolve target Figma node spec for verification."),
     };
 
+    // No measurements yet: hand back a ready-to-run page script instead of an empty report.
+    if args.get("computedStyles").is_none() {
+        if let Some(selector) = target_selector {
+            return ToolResult::text(json!({
+                "node": {"id": resolved_node_id, "name": resolved_node_name},
+                "next": "Run `measureSnippet` in the page (browser evaluate), then call figma_verify_ui again with its `computedStyles` and `rendered` fields.",
+                "measureSnippet": measure_snippet(selector),
+            }).to_string());
+        }
+    }
+
     // 2. Parse computed styles
     let mut computed_map = std::collections::HashMap::new();
     if let Some(comp_val) = args.get("computedStyles").and_then(|v| v.as_object()) {
@@ -245,6 +272,15 @@ pub(super) async fn figma_verify_ui(bridge: BridgeHandle, args: Value) -> ToolRe
     report.layout_discrepancies = layout_diffs;
     report.style_discrepancies = style_diffs;
     report.actionable_fixes = fixes;
+    if let (Some(rendered), Some(id)) = (args.get("rendered").filter(|r| r.is_object()), resolved_node_id.as_deref()) {
+        let params = json!({"id": id, "depth": "full", "expandInstances": true, "limit": 500, "fields": ["geometry", "content", "text", "style"]});
+        match super::spec::read_all(&bridge, params, session_id).await {
+            Ok(nodes) => report.missing_in_render = crate::mcp::verify::missing_in_render(&nodes, rendered),
+            Err(e) => report.actionable_fixes.push(format!("Could not check missing content: {e}")),
+        }
+        let gaps = report.missing_in_render.clone();
+        report.actionable_fixes.extend(gaps);
+    }
     report.visual_summary = format!(
         "UI Verification: {:.1}% match with Figma node '{}' ({})",
         report.match_percentage, report.node_name, report.node_id
@@ -395,6 +431,7 @@ pub(super) async fn figma_prepare_design(bridge: BridgeHandle, args: Value) -> T
         checklist.push(format!("Use {} exact resolved design token colors (no guessing)", color_palette.len()));
     }
 
+    checklist.push("Small UI: match every icon, shadow/effect and fontWeight exactly from the data (not from memory or defaults), then compare against the screenshot".to_string());
     let result_pack = json!({
         "success": true,
         "coverage": {"text":text_coverage,"assets":{"discovered":raw_assets["discovered"],"inspected":raw_assets["inspected"],"exportedIcons":exported_icons.len(),"failures":raw_assets["failures"],"complete":raw_assets.get("icons").and_then(Value::as_array).is_some_and(|icons| icons.len() == exported_icons.len()) && raw_assets.get("truncated").and_then(Value::as_bool) == Some(false) && raw_assets.get("failures").and_then(Value::as_array).is_some_and(Vec::is_empty)}},
@@ -410,7 +447,7 @@ pub(super) async fn figma_prepare_design(bridge: BridgeHandle, args: Value) -> T
         "discoveredCodebaseComponents": matched_components,
         "implementationChecklist": checklist,
         "warnings": warnings,
-        "instructionForAI": "DO NOT guess or invent icons or colors. Use the exact exported SVG components listed in 'exportedIcons'. Refer to 'resolvedColorTokens' for exact semantic-to-hex mappings. Ensure every text in 'allVisibleTexts' is accounted for."
+        "instructionForAI": "DO NOT guess or invent icons or colors. Use the exact exported SVG components listed in 'exportedIcons'. Refer to 'resolvedColorTokens' for exact semantic-to-hex mappings. Ensure every text in 'allVisibleTexts' is accounted for. Small UI is the usual failure: before writing code, go through each icon, shadow and fontWeight (use get_spec mode:outline for exact values) and do not skip any."
     });
 
     let mut result_pack = result_pack;

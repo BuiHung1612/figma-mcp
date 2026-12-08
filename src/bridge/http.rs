@@ -230,7 +230,7 @@ async fn handle_exec(
         Ok(target) => target,
         Err(error) => return (StatusCode::BAD_REQUEST, Json(json!({"error": error}))),
     };
-    let _guard = match tokio::time::timeout(Duration::from_secs(120), lock.lock_owned()).await {
+    let _guard = match tokio::time::timeout(Duration::from_secs(120), lock.write_owned()).await {
         Ok(guard) => guard,
         Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "Figma tab is busy"}))),
     };
@@ -332,9 +332,6 @@ fn usage_report(timings: &std::collections::HashMap<String, (u64, u64)>) -> Valu
     json!({"tools": tools, "unused": unused})
 }
 
-async fn handle_benchmark(State(state): State<BridgeState>) -> impl IntoResponse {
-    Json(super::bench::run(&state).await)
-}
 
 async fn handle_clear(
     State(state): State<BridgeState>,
@@ -985,7 +982,6 @@ pub fn create_router(state: BridgeState) -> Router {
         .route("/exec", post(handle_exec))
         .route("/ws", get(handle_ws))
         .route("/health", get(handle_health))
-        .route("/benchmark", post(handle_benchmark))
         .route("/usage", get(handle_usage))
         .route("/clear", post(handle_clear))
         .route("/sse", get(handle_mcp_sse))

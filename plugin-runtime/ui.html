@@ -459,7 +459,6 @@
     .bench-row span:last-child { color: var(--ink); font-weight: 700; font-variant-numeric: tabular-nums; }
     .usage-row { background: linear-gradient(90deg, var(--hairline) var(--usage), transparent var(--usage)); }
     .bench-note { color: var(--text-muted); margin-top: 6px; }
-    #bench-results { margin-top: 10px; }
 
     /* ── BUTTONS ── */
     .footer { display: flex; gap: 6px; flex-shrink: 0; }
@@ -604,7 +603,7 @@
         <div class="brand-info">
           <div class="brand-title-row">
             <span class="brand-name">Figma Rust MCP</span>
-            <span class="brand-ver" id="runtime-version">v10.0.0</span>
+            <span class="brand-ver" id="runtime-version">v10.1.0</span>
           </div>
           <span class="brand-file" id="doc-display" title="Active Document">Ready</span>
         </div>
@@ -740,7 +739,6 @@
           <button class="t-tab" onclick="setLogFilter('writes', this)">Writes</button>
           <button class="t-tab" onclick="setLogFilter('reads', this)">Reads</button>
           <button class="t-tab tab-err" id="tab-errors" onclick="setLogFilter('errors', this)">Errors <span class="tab-badge-err" id="tab-err-badge" style="display:none">0</span></button>
-          <button class="t-tab" onclick="setLogFilter('bench', this)">Bench</button>
           <button class="t-tab" onclick="setLogFilter('usage', this)">Usage</button>
         </div>
         <div class="terminal-meta">
@@ -757,10 +755,6 @@
             </svg>
           </button>
         </div>
-      </div>
-      <div class="terminal-body" id="bench" style="display:none">
-        <button class="btn btn-primary" id="bench-run" onclick="runBenchmark()">Run benchmark</button>
-        <div id="bench-results"></div>
       </div>
       <div class="terminal-body" id="usage" style="display:none">
         <div id="usage-results"></div>
@@ -912,8 +906,7 @@
       tabs.forEach(function(t) { t.classList.remove("active"); });
       if (el) el.classList.add("active");
 
-      var panelMode = filter === 'bench' || filter === 'usage';
-      document.getElementById("bench").style.display = filter === 'bench' ? "block" : "none";
+      var panelMode = filter === 'usage';
       document.getElementById("usage").style.display = filter === 'usage' ? "block" : "none";
       logEl.style.display = panelMode ? "none" : "";
       if (filter === 'usage') loadUsage();
@@ -970,41 +963,6 @@
       return "p50 " + f(s.p50Ms) + " · p95 " + f(s.p95Ms) + " (n=" + s.n + ")";
     }
 
-    async function runBenchmark() {
-      var btn = document.getElementById("bench-run");
-      var out = document.getElementById("bench-results");
-      btn.disabled = true;
-      btn.textContent = "Running…";
-      try {
-        var res = await fetch(BRIDGE + "/benchmark?" + TOKEN_QS, { method: "POST", signal: AbortSignal.timeout(30000) });
-        if (!res.ok) throw new Error("HTTP " + res.status + " (server older than v4.1?)");
-        var r = await res.json();
-        var rows = [
-          ["Server", "v" + r.version],
-          ["Startup (main → listening)", r.startupMs != null ? r.startupMs.toFixed(1) + "ms" : "—"],
-          ["RAM (RSS)", r.memoryMb != null ? r.memoryMb.toFixed(1) + "MB" : "n/a on this OS"],
-          ["MCP tools/list (in-process)", fmtLatency(r.mcpToolsList)],
-          ["Index search" + (r.indexNodes != null ? " (" + r.indexNodes + " nodes)" : ""), r.indexNodes != null ? fmtLatency(r.indexSearch) : "no index yet"],
-          ["Plugin round trip", fmtLatency(r.pluginRoundTrip)]
-        ];
-        out.innerHTML = "";
-        rows.forEach(function(row) {
-          var div = document.createElement("div");
-          div.className = "bench-row";
-          row.forEach(function(text) { var span = document.createElement("span"); span.textContent = text; div.appendChild(span); });
-          out.appendChild(div);
-        });
-        var note = document.createElement("div");
-        note.className = "bench-note";
-        note.textContent = "Measured " + new Date().toLocaleTimeString() + " on this machine.";
-        out.appendChild(note);
-      } catch (e) {
-        out.textContent = "Benchmark failed: " + e.message;
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "Run benchmark";
-      }
-    }
     // Tool call counts persist in ~/.figma-rust-mcp/usage.json across server restarts.
     async function loadUsage() {
       var out = document.getElementById("usage-results");
@@ -2137,7 +2095,7 @@
         window.addEventListener("pointerup", onPointerUp, { signal: uiEvents.signal });
       }, { signal: uiEvents.signal });
     })();
-    Object.assign(window, { clearLog, closeKeyModal, copyFileLink, copyLogs, copySelectionId, copySelectionLink, exportSelectionImage, focusSelection, handleStatusClick, reconnect, runBenchmark, saveFileKeyFromModal, setLogFilter, triggerManualReindex });
+    Object.assign(window, { clearLog, closeKeyModal, copyFileLink, copyLogs, copySelectionId, copySelectionLink, exportSelectionImage, focusSelection, handleStatusClick, reconnect, saveFileKeyFromModal, setLogFilter, triggerManualReindex });
     parent.postMessage({ pluginMessage: { type: "runtime-ready" } }, "*");
   })();
   </script>

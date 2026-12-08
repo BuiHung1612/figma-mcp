@@ -139,8 +139,22 @@ pub(super) async fn get_spec(bridge: BridgeHandle, args: Value) -> ToolResult {
     let mut out = compact(&data);
     out["coverage"] = coverage;
     out["rawBytes"] = json!(raw_bytes);
+    out["mustCheck"] = json!(super::outline::must_check(&data).trim());
     out["hint"] = json!("Use overview node IDs to read sections individually with mode:spec; continue nextCursor with the same sessionId. maxBytes targets raw node bytes; one oversized node, metadata and component resolution may exceed it.");
     ToolResult::text(out.to_string())
+}
+
+// 4x crops of up to 12 icons, so small glyphs are judged by eye instead of guessed.
+async fn zoom_icons(bridge: &BridgeHandle, data: &Value, session: Option<&str>) -> String {
+    let mut saved = Vec::new();
+    for (id, name, _) in super::outline::details(data).icons.into_iter().take(12) {
+        let Ok(image) = bridge.send_operation("export_image", json!({"id":id,"scale":4,"format":"png"}), session).await else { continue };
+        let path = super::server::export_dir().join(format!("zoom_{}.png", id.replace([':', ';', '/'], "_")));
+        if super::server::save_export_to_disk(&path.to_string_lossy(), &image, "png").await.is_ok() {
+            saved.push(format!("{name} -> {}", path.display()));
+        }
+    }
+    if saved.is_empty() { String::new() } else { format!("# zoom: {}\n", saved.join("; ")) }
 }
 
 // The whole subtree is read (all pages) and only the rendered outline enters context.
@@ -150,7 +164,9 @@ async fn outline(bridge: &BridgeHandle, mut params: Value, args: &Value, session
     let data = match read_all(bridge,params,session).await { Ok(data) => data, Err(e) => return ToolResult::error(e) };
     let text = super::outline::render(&data);
     let coverage = coverage(&data);
-    let header = format!("# outline nodes={} lines={} complete={}{}\n",
+    let mut checks = super::outline::must_check(&data);
+    if args["zoomIcons"] == true { checks.push_str(&zoom_icons(bridge, &data, session).await); }
+    let header = format!("{checks}# outline nodes={} lines={} complete={}{}\n",
         coverage["nodesReturned"], text.lines().count(), coverage["subtreeComplete"],
         if data["componentResolution"]["truncated"] == true { " (instance components truncated)" } else { "" });
     if let Some(path) = args["outputPath"].as_str() {
