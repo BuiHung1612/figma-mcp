@@ -9,6 +9,17 @@
 ### Added
 - **`sharedDir`** (with an absolute `outputPath`): `tokens.css`, `fonts.css` and `assets/` (SVG/PNG, deduplicated by content) are written once and merged across calls; pages only link them, so a font or token is changed in one file. A frame page drops from ~370 KB to ~26 KB.
 
+### Fixed (figma_to_code)
+- An image fill under other layers (a hero photo with text on it) was dropped; it is now exported as the original image and becomes that layer's background with its children kept.
+- A padding or radius token was applied to the whole box when only one side/corner was bound to it; the plugin now reports a padding/radius token only when every side/corner is bound to the same variable. The wrap row gap no longer takes the item-gap token.
+- Exported icons, logos and image tiles now carry `data-node-id` like every other layer.
+- Font families are sanitised: no markup can leave the font class or rule, names that differ only by punctuation no longer overwrite each other.
+- File links are URL-encoded and the shared folder is canonicalised first (spaces, `#`, symlinks); no relative link is written across drives.
+- Shared files: a read error other than "not found" is an error instead of being treated as empty, writes go through a temp file under a lock, assets with a hash collision are not overwritten, and a changed token value is reported in the page head.
+- Notes in the head comment cannot close it early; the tool description now matches behaviour (sharedDir, opacity/gradients/effects stay literal, masks only clip to the parent box).
+- A segment colour that is still a `var()` in multi-style text is dropped instead of emitting an undefined variable.
+- `framework: react-tailwind` is rejected for components (it is for target=project); `sharedDir` needs html.
+
 ### Fixed
 - One component set with duplicate variants ("Component set for node has existing errors") no longer fails reading every frame that uses it.
 

@@ -132,33 +132,74 @@ pub(super) async fn token_sources(bridge: &BridgeHandle, session_id: Option<&str
 const MAX_IMAGE_BASE64: usize = 400_000;
 
 /// Where a page's shared CSS and artwork live: `dir` holds tokens.css, fonts.css and assets/.
+/// Both directories are canonical (symlinks resolved) so relative links point where they say.
 struct Shared { dir: std::path::PathBuf, page_dir: std::path::PathBuf }
 
-/// One HTML page for the node, with every icon/logo as its real SVG and every image fill as PNG.
+/// Read-merge-write of the shared files must not interleave between two exports.
+static SHARED_FILES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Write `bytes` to `path` through a temp file, so a reader never sees half a file.
+async fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    tokio::fs::write(&tmp, bytes).await.map_err(|e| format!("{}: {e}", tmp.display()))?;
+    tokio::fs::rename(&tmp, path).await.map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Existing text file, or empty when it does not exist yet; any other read error is an error
+/// (treating it as empty would overwrite everyone else's tokens).
+async fn read_existing(path: &std::path::Path) -> Result<String, String> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(s) => Ok(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Store `bytes` as `assets/<content name>.<ext>` and return the file name. An existing file with
+/// the same name but different content (hash collision) gets a length suffix instead of being overwritten.
+async fn store_asset(dir: &std::path::Path, bytes: &[u8], ext: &str) -> Result<String, String> {
+    use crate::mcp::shared_css::content_name;
+    tokio::fs::create_dir_all(dir).await.map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut name = format!("{}.{ext}", content_name(bytes));
+    if let Ok(existing) = tokio::fs::read(dir.join(&name)).await {
+        if existing == bytes { return Ok(name); }
+        name = format!("{}-{}.{ext}", content_name(bytes), bytes.len());
+    }
+    write_atomic(&dir.join(&name), bytes).await?;
+    Ok(name)
+}
+
+/// A comment body that cannot end the comment early (`--`, and no trailing `-`).
+fn comment_safe(s: &str) -> String {
+    let mut s = s.to_string();
+    while s.contains("--") { s = s.replace("--", "- -"); }
+    s.trim_end_matches('-').to_string()
+}
+
+/// One HTML page for the node, with every icon/logo as its real SVG and every image fill as its image.
 /// Without `shared` the page is self-contained (assets inline); with it, tokens, fonts and assets
 /// are files in `shared.dir` reused by every page, so a font or token is changed once. Assets that
-/// fail are listed in a comment, never faked.
+/// fail are listed in a comment in the page's head, never faked.
 async fn html_with_assets(bridge: &BridgeHandle, context: &Value, session_id: Option<&str>, shared: Option<&Shared>) -> Result<String, String> {
-    use crate::mcp::codegen::{asset_targets, generate_html_page, Asset, Assets};
-    use crate::mcp::shared_css::{content_name, merge_fonts, merge_tokens, relative, TokenTable};
+    use crate::mcp::codegen::{asset_targets, generate_html_page, Asset, AssetKind, Assets};
+    use crate::mcp::shared_css::{merge_fonts, merge_tokens, relative, url_encode, TokenTable};
     use base64::Engine;
     let mut assets = Assets::new();
     let mut notes = Vec::new();
-    let targets = asset_targets(context);
     let assets_dir = shared.map(|s| s.dir.join("assets"));
-    let href = |name: &str| shared.map(|s| relative(&s.page_dir, &s.dir.join(name))).unwrap_or_default();
-    for (id, is_svg) in targets {
-        if is_svg {
+    // The href of a file inside the shared folder, relative to the page and URL-encoded.
+    let href = |name: &str| -> Result<String, String> {
+        let s = shared.ok_or("no shared folder")?;
+        let rel = relative(&s.page_dir, &s.dir.join(name)).ok_or("sharedDir and outputPath are on different drives: no relative link exists")?;
+        Ok(url_encode(&rel))
+    };
+    for (id, kind) in asset_targets(context) {
+        if kind == AssetKind::Svg {
             match bridge.send_operation("export_svg", json!({"id": id}), session_id).await {
                 Ok(d) => match d["svg"].as_str().and_then(|s| s.find("<svg").map(|i| &s[i..])) {
                     Some(svg) => {
                         let asset = match &assets_dir {
-                            Some(dir) => {
-                                let file = format!("{}.svg", content_name(svg.as_bytes()));
-                                tokio::fs::create_dir_all(dir).await.map_err(|e| e.to_string())?;
-                                tokio::fs::write(dir.join(&file), svg).await.map_err(|e| e.to_string())?;
-                                Asset::SvgFile(href(&format!("assets/{file}")))
-                            }
+                            Some(dir) => Asset::SvgFile(href(&format!("assets/{}", store_asset(dir, svg.as_bytes(), "svg").await?))?),
                             None => Asset::Svg(svg.to_string()),
                         };
                         assets.insert(id, asset);
@@ -169,21 +210,22 @@ async fn html_with_assets(bridge: &BridgeHandle, context: &Value, session_id: Op
                 Err(e) => { notes.push(format!("{id}: svg export failed: {e}")); assets.insert(id, Asset::Svg(String::new())); }
             }
         } else {
-            match bridge.send_operation("export_image", json!({"id": id, "scale": 2, "format": "png"}), session_id).await {
-                Ok(d) => match (d["base64"].as_str(), &assets_dir) {
-                    (Some(b64), Some(dir)) => match base64::engine::general_purpose::STANDARD.decode(b64) {
-                        Ok(bytes) => {
-                            let file = format!("{}.png", content_name(&bytes));
-                            tokio::fs::create_dir_all(dir).await.map_err(|e| e.to_string())?;
-                            tokio::fs::write(dir.join(&file), bytes).await.map_err(|e| e.to_string())?;
-                            assets.insert(id, Asset::Image(href(&format!("assets/{file}"))));
-                        }
-                        Err(e) => notes.push(format!("{id}: image is not valid base64: {e}")),
-                    },
-                    (Some(b64), None) if b64.len() <= MAX_IMAGE_BASE64 => { assets.insert(id, Asset::Image(format!("data:image/png;base64,{b64}"))); }
-                    (Some(_), None) => notes.push(format!("{id}: image over {MAX_IMAGE_BASE64} base64 bytes, left out (pass sharedDir to store it as a file)")),
-                    (None, _) => notes.push(format!("{id}: image export returned no data")),
-                },
+            // A childless image is rendered whole; an image under other layers is only its fill (the photo).
+            let params = if kind == AssetKind::Fill { json!({"id": id, "fill": true}) } else { json!({"id": id, "scale": 2, "format": "png"}) };
+            match bridge.send_operation("export_image", params, session_id).await {
+                Ok(d) => {
+                    let ext = d["format"].as_str().unwrap_or("png");
+                    let mime = match ext { "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif", "webp" => "image/webp", _ => "image/png" };
+                    match (d["base64"].as_str(), &assets_dir) {
+                        (Some(b64), Some(dir)) => match base64::engine::general_purpose::STANDARD.decode(b64) {
+                            Ok(bytes) => { assets.insert(id, Asset::Image(href(&format!("assets/{}", store_asset(dir, &bytes, if ext == "jpeg" { "jpg" } else { ext }).await?))?)); }
+                            Err(e) => notes.push(format!("{id}: image is not valid base64: {e}")),
+                        },
+                        (Some(b64), None) if b64.len() <= MAX_IMAGE_BASE64 => { assets.insert(id, Asset::Image(format!("data:{mime};base64,{b64}"))); }
+                        (Some(_), None) => notes.push(format!("{id}: image over {MAX_IMAGE_BASE64} base64 bytes, left out (pass sharedDir to store it as a file)")),
+                        (None, _) => notes.push(format!("{id}: image export returned no data")),
+                    }
+                }
                 Err(e) => notes.push(format!("{id}: image export failed: {e}")),
             }
         }
@@ -193,18 +235,18 @@ async fn html_with_assets(bridge: &BridgeHandle, context: &Value, session_id: Op
         Ok(v) => Some(TokenTable::from_variables(&v)),
         Err(e) => { notes.push(format!("variables unavailable, colours and sizes are literals: {e}")); None }
     };
-    let links = shared.map(|_| (href("tokens.css"), href("fonts.css")));
+    let links = if shared.is_some() { Some((href("tokens.css")?, href("fonts.css")?)) } else { None };
     let page = generate_html_page(context, &assets, table, links.as_ref().map(|(t, f)| (t.as_str(), f.as_str())))?;
     if let Some(shared) = shared {
-        tokio::fs::create_dir_all(&shared.dir).await.map_err(|e| e.to_string())?;
+        let _guard = SHARED_FILES.lock().await;
         let (tokens_path, fonts_path) = (shared.dir.join("tokens.css"), shared.dir.join("fonts.css"));
-        let old_tokens = tokio::fs::read_to_string(&tokens_path).await.unwrap_or_default();
-        let old_fonts = tokio::fs::read_to_string(&fonts_path).await.unwrap_or_default();
-        tokio::fs::write(&tokens_path, merge_tokens(&old_tokens, &page.vars)).await.map_err(|e| format!("{}: {e}", tokens_path.display()))?;
-        tokio::fs::write(&fonts_path, merge_fonts(&old_fonts, &page.fonts)).await.map_err(|e| format!("{}: {e}", fonts_path.display()))?;
+        let (css, changed) = merge_tokens(&read_existing(&tokens_path).await?, &page.vars);
+        if !changed.is_empty() { notes.push(format!("tokens.css changed for pages exported earlier: {}", changed.join(", "))); }
+        write_atomic(&tokens_path, css.as_bytes()).await?;
+        write_atomic(&fonts_path, merge_fonts(&read_existing(&fonts_path).await?, &page.fonts).as_bytes()).await?;
     }
     let html = page.html;
-    Ok(if notes.is_empty() { html } else { html.replacen("</head>", &format!("<!-- figma_to_code: {} -->\n</head>", notes.join("; ").replace("--", "- -")), 1) })
+    Ok(if notes.is_empty() { html } else { html.replacen("</head>", &format!("<!-- figma_to_code: {} -->\n</head>", comment_safe(&notes.join("; "))), 1) })
 }
 
 /// Whether a tool call may run beside other reads. Names are the internal ones `route` produced.
@@ -768,7 +810,6 @@ async fn handle_tool_call_inner(bridge: BridgeHandle, params: Option<Value>) -> 
             }
 
             let framework = args.get("framework").and_then(|v| v.as_str()).unwrap_or("html");
-            let component_name = args.get("componentName").and_then(|v| v.as_str());
             let output_path = args.get("outputPath").and_then(|v| v.as_str());
 
             let mut op_params = json!({});
@@ -786,17 +827,26 @@ async fn handle_tool_call_inner(bridge: BridgeHandle, params: Option<Value>) -> 
             op_params["expandInstances"] = json!(true);
             match bridge.send_operation("get_design_context", op_params, session_id).await {
                 Ok(context) => {
-                    // Links are relative to the page, so sharedDir needs an absolute outputPath beside it.
+                    // Links are relative to the page, so sharedDir needs an absolute outputPath beside it; both
+                    // folders are created and canonicalised first (symlinks would otherwise break the links).
                     let shared = match (args.get("sharedDir").and_then(|v| v.as_str()), output_path.map(std::path::Path::new)) {
                         (None, _) => None,
-                        (Some(dir), Some(out)) if out.is_absolute() && std::path::Path::new(dir).is_absolute() =>
-                            Some(Shared { dir: dir.into(), page_dir: out.parent().map(std::path::Path::to_path_buf).unwrap_or_default() }),
+                        (Some(dir), Some(out)) if out.is_absolute() && std::path::Path::new(dir).is_absolute() => {
+                            let page_dir = out.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+                            let mut canon = Vec::new();
+                            for d in [std::path::Path::new(dir), page_dir.as_path()] {
+                                if let Err(e) = tokio::fs::create_dir_all(d).await { return ToolResult::error(format!("{}: {e}", d.display())); }
+                                match tokio::fs::canonicalize(d).await { Ok(c) => canon.push(c), Err(e) => return ToolResult::error(format!("{}: {e}", d.display())) }
+                            }
+                            Some(Shared { page_dir: canon.remove(1), dir: canon.remove(0) })
+                        }
                         (Some(_), _) => return ToolResult::error("sharedDir needs an absolute sharedDir and an absolute outputPath"),
                     };
+                    if shared.is_some() && !framework.eq_ignore_ascii_case("html") { return ToolResult::error("sharedDir only applies to framework 'html'"); }
                     let result = if framework.eq_ignore_ascii_case("html") {
                         html_with_assets(&bridge, &context, session_id, shared.as_ref()).await
                     } else {
-                        crate::mcp::codegen::generate_code_from_context(&context, framework, component_name)
+                        Err(format!("Unsupported framework '{framework}': a component converts to 'html' only (react-tailwind is for target=project)"))
                     };
                     match result {
                         Ok(code) => {

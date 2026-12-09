@@ -774,6 +774,19 @@ handlers.export_image = async function(params) {
   }
   if (!node) throw new Error("Node not found for export");
 
+  // fill:true — the original image file of the node's top visible IMAGE fill (children, strokes and
+  // effects are not drawn into it), for a layer that has other content on top of its photo.
+  if (params && params.fill) {
+    var paints = (node.fills && Array.isArray(node.fills)) ? node.fills.filter(function(f) { return f && f.type === "IMAGE" && f.visible !== false && f.imageHash; }) : [];
+    var paint = paints[paints.length - 1];
+    var img = paint && typeof figma.getImageByHash === "function" ? figma.getImageByHash(paint.imageHash) : null;
+    var raw = img ? await img.getBytesAsync() : null;
+    if (!raw || !raw.length) throw new Error("Node has no exportable image fill");
+    var kind = raw[0] === 0x89 && raw[1] === 0x50 ? "png" : raw[0] === 0xFF && raw[1] === 0xD8 ? "jpg"
+      : raw[0] === 0x47 && raw[1] === 0x49 ? "gif" : raw[0] === 0x52 && raw[1] === 0x49 && raw[8] === 0x57 ? "webp" : "png";
+    return { base64: uint8ArrayToBase64(raw), format: kind, nodeId: node.id, nodeName: node.name, sizeBytes: raw.length, fill: true };
+  }
+
   // BUG-05 fix: same as screenshot — force render before export, then put the
   // user's viewport back where it was.
   scale = clampExportScale(node, scale);

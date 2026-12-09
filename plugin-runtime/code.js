@@ -4079,6 +4079,19 @@ handlers.export_image = async function(params) {
   }
   if (!node) throw new Error("Node not found for export");
 
+  // fill:true — the original image file of the node's top visible IMAGE fill (children, strokes and
+  // effects are not drawn into it), for a layer that has other content on top of its photo.
+  if (params && params.fill) {
+    var paints = (node.fills && Array.isArray(node.fills)) ? node.fills.filter(function(f) { return f && f.type === "IMAGE" && f.visible !== false && f.imageHash; }) : [];
+    var paint = paints[paints.length - 1];
+    var img = paint && typeof figma.getImageByHash === "function" ? figma.getImageByHash(paint.imageHash) : null;
+    var raw = img ? await img.getBytesAsync() : null;
+    if (!raw || !raw.length) throw new Error("Node has no exportable image fill");
+    var kind = raw[0] === 0x89 && raw[1] === 0x50 ? "png" : raw[0] === 0xFF && raw[1] === 0xD8 ? "jpg"
+      : raw[0] === 0x47 && raw[1] === 0x49 ? "gif" : raw[0] === 0x52 && raw[1] === 0x49 && raw[8] === 0x57 ? "webp" : "png";
+    return { base64: uint8ArrayToBase64(raw), format: kind, nodeId: node.id, nodeName: node.name, sizeBytes: raw.length, fill: true };
+  }
+
   // BUG-05 fix: same as screenshot — force render before export, then put the
   // user's viewport back where it was.
   scale = clampExportScale(node, scale);
@@ -4826,19 +4839,30 @@ handlers.get_design_context = async function(params) {
     try {
       if (nd.boundVariables) {
         var bvKeys = Object.keys(nd.boundVariables);
+        var boundIds = {};
         for (var bvi = 0; bvi < bvKeys.length; bvi++) {
           var bvk = bvKeys[bvi];
           var binding = nd.boundVariables[bvk];
           var bindId = binding ? (Array.isArray(binding) ? (binding[0] ? binding[0].id : null) : binding.id) : null;
           if (bindId && varNameMap[bindId]) {
             var vName = varNameMap[bindId];
+            boundIds[bvk] = bindId;
             if (bvk === "fills" || bvk === "fill") ctx.fillToken = vName;
             else if (bvk === "strokes" || bvk === "stroke") ctx.strokeToken = vName;
             else if (bvk === "itemSpacing") ctx.gapToken = vName;
-            else if (bvk === "paddingTop" || bvk === "paddingBottom" || bvk === "paddingLeft" || bvk === "paddingRight") ctx.paddingToken = vName;
-            else if (bvk === "topLeftRadius" || bvk === "cornerRadius") ctx.radiusToken = vName;
           }
         }
+        // One padding/radius token only describes the node when every side/corner is bound to the
+        // same variable; otherwise consumers keep the literal values instead of a guessed token.
+        var sameVariable = function(keys) {
+          var first = boundIds[keys[0]];
+          return !!first && keys.every(function(k) { return boundIds[k] === first; }) ? varNameMap[first] : null;
+        };
+        var padName = sameVariable(["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"]);
+        if (padName) ctx.paddingToken = padName;
+        var radiusName = boundIds.cornerRadius ? varNameMap[boundIds.cornerRadius]
+          : sameVariable(["topLeftRadius", "topRightRadius", "bottomRightRadius", "bottomLeftRadius"]);
+        if (radiusName) ctx.radiusToken = radiusName;
       }
     } catch(e) {}
 

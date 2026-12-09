@@ -621,19 +621,30 @@ handlers.get_design_context = async function(params) {
     try {
       if (nd.boundVariables) {
         var bvKeys = Object.keys(nd.boundVariables);
+        var boundIds = {};
         for (var bvi = 0; bvi < bvKeys.length; bvi++) {
           var bvk = bvKeys[bvi];
           var binding = nd.boundVariables[bvk];
           var bindId = binding ? (Array.isArray(binding) ? (binding[0] ? binding[0].id : null) : binding.id) : null;
           if (bindId && varNameMap[bindId]) {
             var vName = varNameMap[bindId];
+            boundIds[bvk] = bindId;
             if (bvk === "fills" || bvk === "fill") ctx.fillToken = vName;
             else if (bvk === "strokes" || bvk === "stroke") ctx.strokeToken = vName;
             else if (bvk === "itemSpacing") ctx.gapToken = vName;
-            else if (bvk === "paddingTop" || bvk === "paddingBottom" || bvk === "paddingLeft" || bvk === "paddingRight") ctx.paddingToken = vName;
-            else if (bvk === "topLeftRadius" || bvk === "cornerRadius") ctx.radiusToken = vName;
           }
         }
+        // One padding/radius token only describes the node when every side/corner is bound to the
+        // same variable; otherwise consumers keep the literal values instead of a guessed token.
+        var sameVariable = function(keys) {
+          var first = boundIds[keys[0]];
+          return !!first && keys.every(function(k) { return boundIds[k] === first; }) ? varNameMap[first] : null;
+        };
+        var padName = sameVariable(["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"]);
+        if (padName) ctx.paddingToken = padName;
+        var radiusName = boundIds.cornerRadius ? varNameMap[boundIds.cornerRadius]
+          : sameVariable(["topLeftRadius", "topRightRadius", "bottomRightRadius", "bottomLeftRadius"]);
+        if (radiusName) ctx.radiusToken = radiusName;
       }
     } catch(e) {}
 

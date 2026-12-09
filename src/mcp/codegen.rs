@@ -1,5 +1,5 @@
 use crate::mcp::color::{number, Rgba};
-use crate::mcp::shared_css::{token_var, with_tokens, TokenTable};
+use crate::mcp::shared_css::{font_class, font_rule, token_var, with_tokens, TokenTable};
 use crate::mcp::verify::{box4, px};
 use serde_json::{json, Value};
 
@@ -187,7 +187,7 @@ fn padding_classes(pad: [f64; 4], token: Option<&str>, classes: &mut Vec<String>
 fn layout_classes(layout: &Value, gap_token: Option<&str>, padding_token: Option<&str>, classes: &mut Vec<String>) {
     let gap_class = |prefix: &str, v: &Value| px(v).filter(|g| *g > 0.0).map(|g| {
         // The gap token binds itemSpacing only, never the wrap row gap.
-        let var = gap_token.filter(|_| v == &layout["gap"]).and_then(|t| token_var(t, &format!("{}px", number(g))));
+        let var = gap_token.filter(|_| prefix != "gap-y").and_then(|t| token_var(t, &format!("{}px", number(g))));
         match var { Some(var) => format!("{prefix}-[{var}]"), None => format!("{prefix}-{}", px_to_tailwind_spacing(g)) }
     });
     if layout["display"] == "grid" {
@@ -352,7 +352,8 @@ fn typography_classes(node: &Value, typo: &Value, classes: &mut Vec<String>) {
         classes.push(format!("text-[{}px]", number(size)));
     }
     if let Some(family) = typo["fontFamily"].as_str().filter(|f| !f.is_empty()) {
-        classes.push(format!("font-['{}']", family.replace(['\'', '"'], "").replace(' ', "_")));
+        // HTML pages get a safe `ff-<slug>` class with a fallback stack; other output a Tailwind arbitrary value.
+        classes.push(font_class(family).unwrap_or_else(|| format!("font-['{}']", family.replace(['\'', '"'], "").replace(' ', "_"))));
     }
     let style = typo["fontWeight"].as_str().unwrap_or("").to_lowercase().replace([' ', '-'], "");
     if style.contains("italic") { classes.push("italic".into()); }
@@ -537,7 +538,8 @@ fn text_markup(node: &Value, d: Dialect, fallback: &str) -> String {
     let attr = if d == Dialect::Jsx { "className" } else { "class" };
     segments.iter().map(|seg| {
         let mut probe = json!({"type": "TEXT", "text": seg});
-        if let Some(fill) = seg["fill"].as_str() { probe["fill"] = json!(fill); }
+        // A segment colour that is still a var() would be undefined here; the literal paint is not available per segment.
+        if let Some(fill) = seg["fill"].as_str().filter(|f| !f.contains("var(")) { probe["fill"] = json!(fill); }
         let classes = node_to_tailwind_classes(&probe);
         let text = escape_text(seg["text"].as_str().unwrap_or(""), d);
         if classes.is_empty() { text } else { format!("<span {attr}=\"{}\">{text}</span>", classes.join(" ")) }
@@ -605,7 +607,19 @@ fn render_markup(node: &Value, out: &mut String, indent_level: usize, d: Dialect
     }
     let attr = if d == Dialect::Jsx { "className" } else { "class" };
     // Icons, logos and image fills are the real exported SVG / PNG, never a coloured box.
-    if let Some(asset) = node["id"].as_str().and_then(|id| assets.get(id)) {
+    let has_children = node["children"].as_array().is_some_and(|c| !c.is_empty());
+    let asset = node["id"].as_str().and_then(|id| assets.get(id));
+    // An image fill under children is a background: the layer keeps its children and carries the image.
+    let mut fill_style = String::new();
+    if let (Some(Asset::Image(uri)), true) = (asset, has_children) {
+        if !classes.iter().any(|c| c.starts_with("bg-cover") || c.starts_with("bg-contain") || c.starts_with("bg-repeat")) { classes.push("bg-cover bg-center".into()); }
+        fill_style = format!(" style=\"background-image:url('{uri}')\"");
+    }
+    let data_id = match (d, node["id"].as_str()) {
+        (Dialect::Html, Some(id)) => format!(" data-node-id=\"{}\"", escape_text(id, d).replace('"', "&quot;")),
+        _ => String::new(),
+    };
+    if let Some(asset) = asset.filter(|a| !has_children || !matches!(a, Asset::Image(_))) {
         let indent = "  ".repeat(indent_level);
         match asset {
             Asset::Svg(_) | Asset::SvgFile(_) => {
@@ -619,21 +633,17 @@ fn render_markup(node: &Value, out: &mut String, indent_level: usize, d: Dialect
                 }
                 classes.push("[&>svg]:block [&>svg]:w-full [&>svg]:h-full".into());
                 let inner = match asset { Asset::SvgFile(path) => format!("<img src=\"{path}\" alt=\"\" class=\"block w-full h-full\">"), Asset::Svg(svg) => svg.clone(), Asset::Image(_) => String::new() };
-                out.push_str(&format!("{indent}<div {attr}=\"{}\">{inner}</div>\n", classes.join(" ")));
+                out.push_str(&format!("{indent}<div {attr}=\"{}\"{data_id}>{inner}</div>\n", classes.join(" ")));
             }
             Asset::Image(uri) => {
                 if !classes.iter().any(|c| c.starts_with("bg-cover") || c.starts_with("bg-contain")) { classes.push("bg-cover bg-center".into()); }
-                out.push_str(&format!("{indent}<div {attr}=\"{}\" style=\"background-image:url({uri})\"></div>\n", classes.join(" ")));
+                out.push_str(&format!("{indent}<div {attr}=\"{}\" style=\"background-image:url('{uri}')\"{data_id}></div>\n", classes.join(" ")));
             }
         }
         return;
     }
     let class_attr = if classes.is_empty() { String::new() } else { format!(" {attr}=\"{}\"", classes.join(" ")) };
-    let node_id = match (d, node["id"].as_str()) {
-        (Dialect::Html, Some(id)) => format!(" data-node-id=\"{}\"", escape_text(id, d).replace('"', "&quot;")),
-        _ => String::new(),
-    };
-    let attrs = format!("{class_attr}{}{node_id}", image_attr(node));
+    let attrs = format!("{class_attr}{}{data_id}{fill_style}", image_attr(node));
 
     if node_type == "TEXT" {
         out.push_str(&format!("{indent}<{tag}{attrs}>{}</{tag}>\n", text_markup(node, d, name)));
@@ -660,6 +670,11 @@ fn render_markup(node: &Value, out: &mut String, indent_level: usize, d: Dialect
 }
 
 // ── Plain HTML Generator ─────────────────────────────────────────────────────
+
+/// What a layer is exported as: vector artwork (SVG), a childless image (PNG), or just the image
+/// fill of a layer that has children drawn on top (the original image file).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum AssetKind { Svg, Image, Fill }
 
 /// Svg is inlined markup, SvgFile a path to the stored file; Image is a data URI or a path.
 pub enum Asset { Svg(String), SvgFile(String), Image(String) }
@@ -688,13 +703,16 @@ fn has_vector(node: &Value) -> bool {
 
 /// Layers that must be exported instead of drawn from CSS: vector artwork (icons, logos) as SVG,
 /// childless image fills as PNG. Topmost layer only; the root frame itself is never an asset.
-pub fn asset_targets(context: &Value) -> Vec<(String, bool)> {
-    fn walk(node: &Value, root: bool, out: &mut Vec<(String, bool)>) {
+pub fn asset_targets(context: &Value) -> Vec<(String, AssetKind)> {
+    fn walk(node: &Value, root: bool, out: &mut Vec<(String, AssetKind)>) {
         let (ty, id) = (node["type"].as_str().unwrap_or(""), node["id"].as_str());
         if let (false, Some(id)) = (root || node["isMask"] == true, id) {
-            if VECTORS.contains(&ty) || (ty != "TEXT" && !padded_layout(node) && shape_only(node) && has_vector(node)) { out.push((id.to_string(), true)); return; }
+            if VECTORS.contains(&ty) || (ty != "TEXT" && !padded_layout(node) && shape_only(node) && has_vector(node)) { out.push((id.to_string(), AssetKind::Svg)); return; }
             let image = node["paintData"].as_array().into_iter().flatten().any(|p| p["type"] == "IMAGE" && p["visible"] != false);
-            if image && node["children"].as_array().is_none_or(|c| c.is_empty()) { out.push((id.to_string(), false)); return; }
+            if image {
+                if node["children"].as_array().is_none_or(|c| c.is_empty()) { out.push((id.to_string(), AssetKind::Image)); return; }
+                out.push((id.to_string(), AssetKind::Fill));
+            }
         }
         for c in node["children"].as_array().into_iter().flatten() { walk(c, false, out); }
     }
@@ -748,26 +766,17 @@ pub struct Page {
 /// (hrefs of tokens.css and fonts.css) the CSS is shared and the page only links it; without,
 /// the page is self-contained.
 pub fn generate_html_page(context: &Value, assets: &Assets, tokens: Option<TokenTable>, links: Option<(&str, &str)>) -> Result<Page, String> {
-    let (rendered, vars) = with_tokens(tokens, || {
+    let ((name, body), vars, families) = with_tokens(tokens, || {
         let root = normalize_html(context);
         let mut body = String::new();
         render_markup(&root, &mut body, 1, Dialect::Html, assets);
         (root["name"].as_str().unwrap_or("Figma frame").to_string(), body)
     });
-    let (name, body) = rendered;
     let title = escape_text(&name, Dialect::Html);
-    // font-['Avenir_Next_LT_Pro'] has no fallback; give each family a class with a real stack.
-    let font = regex::Regex::new(r"font-\['([^']+)'\]").map_err(|e| e.to_string())?;
-    let mut fonts = std::collections::BTreeMap::new();
-    let body = font.replace_all(&body, |c: &regex::Captures| {
-        let family = c[1].replace('_', " ");
-        let class = format!("ff-{}", family.to_lowercase().replace(' ', "-"));
-        fonts.insert(class.clone(), format!(".{class}{{font-family:'{family}',-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Helvetica,Arial,sans-serif}}"));
-        class
-    }).into_owned();
+    let fonts: std::collections::BTreeMap<String, String> = families.iter().map(|(class, family)| (class.clone(), font_rule(class, family))).collect();
     let css = match links {
         Some((tokens, fonts)) => format!("<link rel=\"stylesheet\" href=\"{tokens}\">\n<link rel=\"stylesheet\" href=\"{fonts}\">\n<style>body{{margin:0;-webkit-font-smoothing:antialiased}}</style>\n"),
-        None => format!("<style>\nbody{{margin:0;-webkit-font-smoothing:antialiased}}\n{}{}</style>\n", crate::mcp::shared_css::merge_tokens("", &vars), fonts.values().map(|r| format!("{r}\n")).collect::<String>()),
+        None => format!("<style>\nbody{{margin:0;-webkit-font-smoothing:antialiased}}\n{}{}</style>\n", crate::mcp::shared_css::merge_tokens("", &vars).0, fonts.values().map(|r| format!("{r}\n")).collect::<String>()),
     };
     let html = format!("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>{title}</title>\n<script src=\"https://cdn.tailwindcss.com\"></script>\n{css}</head>\n<body>\n{body}</body>\n</html>\n");
     Ok(Page { html, vars, fonts })
@@ -919,18 +928,44 @@ mod tests {
     }
 
     #[test]
+    fn image_under_children_is_a_background_and_assets_carry_node_ids() {
+        let ctx = json!({"type":"FRAME","name":"Page","id":"0:1","children":[{"type":"FRAME","name":"Hero","id":"1:1","size":{"width":100,"height":50},
+            "paintData":[{"type":"IMAGE","imageHash":"h","visible":true}],
+            "children":[{"type":"TEXT","id":"1:2","name":"T","characters":"Hi","text":{"content":"Hi"}},
+                        {"type":"VECTOR","id":"1:3","name":"icon","size":{"width":16,"height":16}}]}]});
+        assert_eq!(asset_targets(&ctx), vec![("1:1".to_string(), AssetKind::Fill), ("1:3".to_string(), AssetKind::Svg)]);
+        let mut assets = Assets::new();
+        assets.insert("1:1".into(), Asset::Image("assets/a%20b.jpg".into()));
+        assets.insert("1:3".into(), Asset::SvgFile("assets/i.svg".into()));
+        let html = generate_html_document(&ctx, &assets).unwrap();
+        assert!(html.contains("background-image:url('assets/a%20b.jpg')") && html.contains(">Hi<"), "{html}");
+        assert!(html.contains("<img src=\"assets/i.svg\"") && html.contains("data-node-id=\"1:3\"") && html.contains("data-node-id=\"1:1\""), "{html}");
+    }
+
+    #[test]
+    fn gap_token_never_binds_the_wrap_row_gap_and_unsafe_fonts_are_neutralised() {
+        let table = TokenTable::from_variables(&json!({"resolvedTokens": {"space-8": 8}, "resolvedTokensByMode": {}}));
+        let node = json!({"type":"FRAME","name":"W","id":"1:1","gapToken":"space-8",
+            "layout":{"display":"flex","flexDirection":"row","wrap":"wrap","gap":"8px","rowGap":"8px"},
+            "children":[{"type":"TEXT","id":"1:2","characters":"x","text":{"content":"x","fontFamily":"Bad</style><script>1</script>","fontSize":12}}]});
+        let page = generate_html_page(&node, &Assets::new(), Some(table), None).unwrap();
+        assert!(page.html.contains("gap-x-[var(--space-8)]") && page.html.contains("gap-y-2"), "{}", page.html);
+        assert!(!page.html.contains("<script>1") && !page.fonts.values().any(|r| r.contains('<')), "{}", page.html);
+    }
+
+    #[test]
     fn vectors_and_image_fills_become_assets_and_are_inlined() {
         let ctx = json!({"id":"root","type":"FRAME","name":"R","layout":{"display":"flex","flexDirection":"row"},"children":[
             {"id":"icon","type":"INSTANCE","name":"Search","size":{"width":20,"height":20},"children":[{"id":"v","type":"VECTOR"}]},
             {"id":"dot","type":"FRAME","name":"Dot","children":[{"id":"e","type":"ELLIPSE"}]},
             {"id":"qr","type":"RECTANGLE","name":"QR","size":{"width":56,"height":56},"paintData":[{"type":"IMAGE","imageHash":"h"}]},
             {"id":"t","type":"TEXT","name":"T","text":{"content":"x"}}]});
-        assert_eq!(asset_targets(&ctx), vec![("icon".to_string(), true), ("qr".to_string(), false)]);
+        assert_eq!(asset_targets(&ctx), vec![("icon".to_string(), AssetKind::Svg), ("qr".to_string(), AssetKind::Image)]);
         let mut assets = Assets::new();
         assets.insert("icon".into(), Asset::Svg("<svg id=\"s\"></svg>".into()));
         assets.insert("qr".into(), Asset::Image("data:image/png;base64,AAAA".into()));
         let html = generate_html_document(&ctx, &assets).unwrap();
-        assert!(html.contains("<svg id=\"s\"></svg></div>") && html.contains("background-image:url(data:image/png;base64,AAAA)"), "{html}");
+        assert!(html.contains("<svg id=\"s\"></svg></div>") && html.contains("background-image:url('data:image/png;base64,AAAA')"), "{html}");
     }
 
     /// Real `get_design_context` output captured from the plugin.
