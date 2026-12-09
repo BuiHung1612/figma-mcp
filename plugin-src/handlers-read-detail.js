@@ -524,12 +524,16 @@ handlers.get_design_context = async function(params) {
 
   // Same rule as sanitize_token_name in src/mcp/tokens.rs, so var(--x) here
   // matches the custom properties figma_to_code target=tokens exports.
+  // Limitation: the Rust exporter may prepend a user-chosen prefix (prefix=) or a collection
+  // name for colliding names; this reader cannot know either, so var(--x) is exact only for
+  // an unprefixed export.
+  var keepChar;
+  try { var keepRe = new RegExp("[\\p{L}\\p{N}]", "u"); keepChar = function(ch) { return keepRe.test(ch); }; }
+  catch (e) { keepChar = function(ch) { return /[0-9]/.test(ch) || ch.toLowerCase() !== ch.toUpperCase(); }; }
   function tokenCssName(name) {
     var s = String(name).trim().replace(/[\/ _.]/g, "-"), out = "";
-    for (var ci = 0; ci < s.length; ci++) {
-      var ch = s.charAt(ci);
-      if (ch === "-" || /[0-9]/.test(ch) || ch.toLowerCase() !== ch.toUpperCase()) out += ch;
-    }
+    // for..of walks code points so astral letters are not split into surrogates.
+    for (var ch of s) { if (ch === "-" || keepChar(ch)) out += ch; }
     return out.replace(/^-+|-+$/g, "").toLowerCase();
   }
 
@@ -950,9 +954,14 @@ handlers.get_styles = async function() {
 handlers.get_local_components = async function() {
   var comps = [], sets = [];
   var pages = figma.root.children || [];
+  // loadAsync on every page can outlast the 60s operation timeout on a big file; stop at a
+  // budget and return what was found, flagged partial, instead of timing out with nothing.
+  var deadline = Date.now() + 40000, partial = false, pagesScanned = 0;
   for (var pi = 0; pi < pages.length; pi++) {
+    if (Date.now() > deadline) { partial = true; break; }
     var page = pages[pi];
     if (typeof page.loadAsync === "function") await page.loadAsync();
+    pagesScanned++;
     // Cursor stack avoids recursion and copying all descendants at once.
     var stack = [{ children: page.children || [], next: 0 }];
     var visited = 0, sliceStart = Date.now();
@@ -971,9 +980,11 @@ handlers.get_local_components = async function() {
       if (++visited % 100 === 0 || Date.now() - sliceStart >= 8) {
         await yieldToUI(0);
         sliceStart = Date.now();
+        if (Date.now() > deadline) { partial = true; break; }
       }
     }
     await yieldToUI(0);
+    if (partial) break;
   }
 
   function readPropertyDefinitions(n) {
@@ -1035,6 +1046,9 @@ handlers.get_local_components = async function() {
     components: componentList,
     componentSets: componentSets,
     total: componentList.length + componentSets.length,
+    partial: partial || undefined,
+    pagesScanned: partial ? pagesScanned : undefined,
+    pagesTotal: partial ? pages.length : undefined,
   };
 };
 
@@ -1096,10 +1110,22 @@ handlers.get_variables = async function() {
     var resolvedTokensMap = {};
     var resolvedTokensByMode = {}; // modeName -> { variable: value }, so Mobile frames are not read with Website values
     var diagnostics = [];
+    // Two collections may define the same bare name with different values; these maps are keyed
+    // by bare name, so such names are dropped from every map and reported as ambiguousTokens.
+    var tokenOwner = {}, ambiguous = {};
+    function putToken(target, scope, col, name, value) {
+      var key = scope + "\u0000" + name;
+      if (Object.prototype.hasOwnProperty.call(target, name)) {
+        if (tokenOwner[key] !== col.id && JSON.stringify(target[name]) !== JSON.stringify(value)) ambiguous[name] = true;
+        return;
+      }
+      target[name] = value;
+      tokenOwner[key] = col.id;
+    }
     function byMode(col, modeId, name, value) {
       var m = col.modes.filter(function(x) { return x.modeId === modeId; })[0];
       if (!m) return;
-      (resolvedTokensByMode[m.name] = resolvedTokensByMode[m.name] || {})[name] = value;
+      putToken(resolvedTokensByMode[m.name] = resolvedTokensByMode[m.name] || {}, m.name, col, name, value);
     }
     for (var cacheId in varsById) variableCache.set(cacheId, varsById[cacheId]);
 
@@ -1117,7 +1143,7 @@ handlers.get_variables = async function() {
             if (val && typeof val === "object" && "r" in val && "g" in val && "b" in val) {
               var hexVal = rgbToHex(val, val.a);
               values[modeId] = hexVal;
-              if (modeId === col.defaultModeId) resolvedTokensMap[v.name] = hexVal;
+              if (modeId === col.defaultModeId) putToken(resolvedTokensMap, "", col, v.name, hexVal);
               byMode(col, modeId, v.name, hexVal);
             } else if (val && typeof val === "object" && val.type === "VARIABLE_ALIAS" && val.id) {
               var modeName = col.modes.filter(function(m) { return m.modeId === modeId; })[0];
@@ -1136,11 +1162,11 @@ handlers.get_variables = async function() {
                 resolvedValue: finalHexOrVal,
               };
               if (finalHexOrVal === null || finalHexOrVal === undefined) diagnostics.push({ variableId: v.id, modeId: modeId, message: "Unresolved alias " + val.id });
-              if (modeId === col.defaultModeId && finalHexOrVal !== null && finalHexOrVal !== undefined) resolvedTokensMap[v.name] = finalHexOrVal;
+              if (modeId === col.defaultModeId && finalHexOrVal !== null && finalHexOrVal !== undefined) putToken(resolvedTokensMap, "", col, v.name, finalHexOrVal);
               if (finalHexOrVal !== null && finalHexOrVal !== undefined) byMode(col, modeId, v.name, finalHexOrVal);
             } else {
               values[modeId] = val;
-              if (modeId === col.defaultModeId && val !== undefined && val !== null) resolvedTokensMap[v.name] = val;
+              if (modeId === col.defaultModeId && val !== undefined && val !== null) putToken(resolvedTokensMap, "", col, v.name, val);
               if (val !== undefined && val !== null) byMode(col, modeId, v.name, val);
             }
           }
@@ -1171,7 +1197,12 @@ handlers.get_variables = async function() {
   stalledVariableLookups.splice(0).forEach(function(label) {
     diagnostics.push({ message: "Figma did not answer " + label + " within 2s; value left unresolved" });
   });
-  return { schemaVersion: 2, collections: collections, resolvedTokens: resolvedTokensMap, resolvedTokensByMode: resolvedTokensByMode, diagnostics: diagnostics };
+  var ambiguousTokens = Object.keys(ambiguous).sort();
+  ambiguousTokens.forEach(function(name) {
+    delete resolvedTokensMap[name];
+    for (var modeKey in resolvedTokensByMode) delete resolvedTokensByMode[modeKey][name];
+  });
+  return { schemaVersion: 2, collections: collections, resolvedTokens: resolvedTokensMap, resolvedTokensByMode: resolvedTokensByMode, ambiguousTokens: ambiguousTokens, diagnostics: diagnostics };
 };
 
 handlers.get_variable_tokens = handlers.get_variables;
@@ -1195,12 +1226,15 @@ handlers.getUnmappedComponents = handlers.get_unmapped_components;
 handlers.export_assets = async function(params) {
   var id = params ? (params.id || params.nodeId) : null;
   var targetNode = null;
-  if (id) targetNode = await findNodeByIdAsync(id);
-  if (!targetNode) {
+  if (id) {
+    targetNode = await findNodeByIdAsync(id);
+    if (!targetNode) throw new Error("Node " + id + " not found");
+  } else {
     var sel = figma.currentPage.selection;
-    targetNode = sel && sel.length > 0 ? sel[0] : figma.currentPage;
+    // Walking the whole page synchronously can freeze Figma on a large file; ask for a frame.
+    if (!sel || !sel.length) throw new Error("export_assets needs a nodeId or a selected frame; it does not scan the whole page");
+    targetNode = sel[0];
   }
-  if (!targetNode) throw new Error("No node found to export assets from");
 
   var icons = [];
   var images = [];
@@ -1269,8 +1303,10 @@ handlers.export_assets = async function(params) {
   }
 
   var nodesToInspect = [];
+  var ASSET_VISIT_CAP = 20000, assetVisited = 0, assetWalkTruncated = false;
   function collectAssetNodes(nd, depth) {
     if (!nd || nd.visible === false || depth > 20) return;
+    if (++assetVisited > ASSET_VISIT_CAP) { assetWalkTruncated = true; return; }
     if (isVectorIcon(nd)) {
       nodesToInspect.push({ node: nd, kind: "icon" });
       return;
@@ -1348,7 +1384,8 @@ handlers.export_assets = async function(params) {
     totalImages: images.length,
     inspected: exportLimit,
     discovered: nodesToInspect.length,
-    truncated: nodesToInspect.length > exportLimit,
+    truncated: nodesToInspect.length > exportLimit || assetWalkTruncated,
+    traversalTruncated: assetWalkTruncated || undefined,
     failures: failures,
     icons: icons,
     images: images

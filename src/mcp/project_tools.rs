@@ -153,7 +153,13 @@ fn measure_snippet(selector: &str) -> String {
   const cs = getComputedStyle(el);
   const computedStyles = Object.fromEntries(keys.map(k => [k, cs.getPropertyValue(k)]));
   const all = [el, ...el.querySelectorAll("*")];
-  const texts = all.filter(n => n.children.length === 0 && n.textContent.trim()).map(n => n.textContent.trim());
+  // An element whose children are all inline (br, span, b, ...) is one text, so <p>a<br>b</p> reads "a b";
+  // otherwise only its own text nodes count and block children report themselves.
+  const inline = "br,wbr,span,b,strong,em,i,a,small,sup,sub,u,s,mark,code,abbr,label";
+  const flat = n => [...n.childNodes].map(c => c.nodeName === "BR" ? " " : c.textContent).join("").replace(/\s+/g, " ").trim();
+  const isText = n => !!n && flat(n) !== "" && [...n.children].every(c => c.matches(inline));
+  const own = n => [...n.childNodes].filter(c => c.nodeType === 3).map(c => c.textContent.trim()).filter(Boolean);
+  const texts = all.flatMap(n => isText(n) ? (n !== el && isText(n.parentElement) ? [] : [flat(n)]) : own(n));
   // Same bounds as the Figma side (8-64px); a wrapper holding an svg/img counts once, nested svg parts never.
   const small = n => {{ const r = n.getBoundingClientRect(); return r.width >= 8 && r.height >= 8 && r.width <= 64 && r.height <= 64; }};
   const iconCount = all.filter(n => small(n) && !n.parentElement?.closest("svg") &&
@@ -710,5 +716,15 @@ mod scaffold_tests {
         assert!(code.contains("\"size=lg|hasIcon=true\": ButtonSizeLgHasIconTrue,"), "{code}");
         assert!(code.contains("({ size = \"sm\", hasIcon = \"false\", className = '' })"), "{code}");
         assert!(code.contains("variants[[`size=${size}`, `hasIcon=${hasIcon}`].join('|')] ?? ButtonSizeSmHasIconFalse"), "{code}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn measure_snippet_reads_text_through_br_and_inline_children() {
+        let js = super::measure_snippet("#card");
+        assert!(js.contains(r#"c.nodeName === "BR" ? " ""#) && js.contains("const isText"), "{js}");
+        assert!(js.contains(r"replace(/\s+/g"), "{js}");
     }
 }

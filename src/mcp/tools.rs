@@ -25,7 +25,7 @@ To implement a design: get_spec mode='outline' on each frame (one line per layer
 
 VARIABLE MODES: one token can hold different numbers per mode (radius-8 is 8 in Website, 6 in Mobile). The number printed in outline/spec (r6(radius-8)) is the value resolved for that node's own mode: use it, never the Website value or a value guessed from the token name. get_variables returns values for every mode (valuesByMode) and resolvedTokensByMode; get_tokens with format exports one theme block per mode.
 
-MANY NODES AT ONCE: nodeIds=[...] runs any read operation over many nodes (e.g. {operation:'get_spec', mode:'outline', nodeIds:[every frame of a section]}); queries=[...] runs several search_nodes; operation='batch' + operations=[...] (max 30 argument objects) mixes different reads. Results come back as {results:[{operation, target, ok, result}]}; one failure does not stop the others. Exports, screenshot and refresh cannot be batched.
+MANY NODES AT ONCE: nodeIds=[...] runs one read operation over many nodes (e.g. {operation:'get_spec', mode:'outline', nodeIds:[every frame of a section]}); queries=[...] runs several search_nodes; operation='batch' + operations=[...] (max 30 argument objects) mixes different reads. Items are routed exactly like standalone calls (get_spec, read_nodes, inspect_node, subtree, typography, search_*, index_status, rules, get_* ...) and at most 6 run at once. Results come back as {results:[{operation, target, ok, result, savedTo?}]}; one failure does not stop the others. CANNOT be batched or fanned out: batch, refresh, screenshot, export_image, export_svg, export_node, export_assets, export_icons (call them on their own). Item-level sessionId/taskId are ignored in favour of the outer call's. With outputPath and nodeIds, one file per node is written (the node id is inserted before the extension).
 
 Other operations. Nodes: get_selection, read_nodes (flat raw records; fields, expandInstances, includeHidden, names=true), inspect_node (CSS, layout, tokens, typography; defaults to selection; takes nodeIds), scan_design, get_css. Search (in-memory index): search_nodes, search_components, search_styles, search_variables, subtree, typography, index_status, refresh. Design system: rules, get_styles, get_variables, get_tokens, get_local_components, get_component_map. Export: screenshot (withAnnotations for numbered boxes), export_image (png/jpg), export_svg; outputPath saves to disk.".to_string(),
             input_schema: json!({
@@ -45,13 +45,13 @@ Other operations. Nodes: get_selection, read_nodes (flat raw records; fields, ex
                     "nodeName": { "type": "string", "description": "Alternative to nodeId." },
                     "fields": { "type":"array", "items":{"type":"string","enum":["geometry","content","text","style","layout","tokens","component"]}, "minItems":1, "description":"Node field groups; default geometry, content." },
                     "depth": { "oneOf":[{"type":"integer","minimum":0,"maximum":256},{"type":"string","enum":["full"]}], "description":"Default: page 0, frame full." },
-                    "limit": { "type":"integer", "minimum":1, "maximum":500, "description":"Nodes per page (default 200) or search results (default 30)." },
+                    "limit": { "type":"integer", "minimum":1, "maximum":500, "description":"Nodes per page (default 200, max 500); search_nodes results (default 30, max 100); search_styles/search_variables (default 50, max 200); get_local_components (default 200, max 500). Larger values are clamped." },
                     "cursor": { "type":"string", "description":"nextCursor from the previous page; send with limit only." },
                     "expandInstances": { "type":"boolean", "description":"Read instance children (default false; scan_design true)." },
                     "includeHidden": { "type": "boolean", "description": "Include hidden layers (default false)." },
-                    "detail": { "type": "string", "description": "'compact' (default): lossless _compression when smaller, see _compression.decode. 'full': raw payload." },
-                    "precision": { "type": "string", "enum": ["exact", "rounded"], "description": "rounded uses integer geometry." },
-                    "maxNodes": { "type": "number", "description": "get_selection/scan_design node budget; truncation sets meta.nodesTruncated." },
+                    "detail": { "type": "string", "description": "get_spec, read_nodes, inspect_node, get_selection: 'compact' (default) is lossless _compression when smaller, see _compression.decode; 'full' is the raw payload." },
+                    "precision": { "type": "string", "enum": ["exact", "rounded"], "description": "get_selection/scan_design only: rounded uses integer geometry (get_spec and read_nodes are always exact)." },
+                    "maxNodes": { "type": "number", "description": "get_selection/scan_design only: node budget; truncation sets meta.nodesTruncated. get_spec pages with limit/maxBytes/cursor instead." },
                     "absolute": { "type": "boolean", "description": "get_selection: absoluteBoundingBox on every node." },
                     "mode": {"type":"string","enum":["overview","spec","detail","outline"],"description":"get_spec: overview (default, depth 2), spec (one section deep), detail (one node), outline (whole subtree as one line per layer: text styles, spacing, colors with token names; vectors pruned, repeated siblings collapsed — the cheapest way to implement a design)."},
                     "maxBytes": {"type":"integer","minimum":1024,"maximum":1000000,"description":"get_spec page byte target (default 24000)."},
@@ -62,13 +62,13 @@ Other operations. Nodes: get_selection, read_nodes (flat raw records; fields, ex
                     "includeComponents": { "type": "boolean", "description": "refresh: also index the component catalogue." },
                     "format": { "type": "string", "enum": ["png", "jpg"], "description": "export_image format (default png)." },
                     "scale": { "type": "number", "description": "screenshot (default 1) / export_image (default 2) scale." },
-                    "operations": { "type": "array", "maxItems": 30, "items": {"type": "object"}, "description": "operation=batch: up to 30 figma_read argument objects (no exports/refresh) run in parallel in one call; returns {results:[{operation, target, ok, result}]}." },
-                    "nodeIds": { "type": "array", "items": {"type": "string"}, "description": "Any read operation (get_spec, read_nodes, get_css, ...) over many nodes in ONE call, same other arguments, e.g. {operation:'get_spec', mode:'outline', nodeIds:[...]} for every frame of a section. Prefer this to one call per node." },
+                    "operations": { "type": "array", "maxItems": 30, "items": {"type": "object"}, "description": "operation=batch: up to 30 figma_read argument objects (no batch, refresh or exports) run at most 6 at a time in one call; returns {results:[{operation, target, ok, result}]}." },
+                    "nodeIds": { "type": "array", "items": {"type": "string"}, "description": "One read operation (get_spec, read_nodes, inspect_node, get_css, subtree, typography, ...; not exports/refresh) over many nodes in ONE call, same other arguments, e.g. {operation:'get_spec', mode:'outline', nodeIds:[...]} for every frame of a section. Prefer this to one call per node." },
                     "queries": { "type": "array", "items": {"type": "string"}, "description": "operation=search_nodes: several queries in one call." },
                     "zoomIcons": { "type": "boolean", "description": "get_spec mode=outline: also save 4x PNG crops of up to 12 icons and list their paths." },
                     "withAnnotations": { "type": "boolean", "description": "screenshot: numbered bounding-box overlays." },
                     "outputPath": { "type": "string", "description": "Save exports or the full get_spec scope to this file; returns the path. Absolute path." },
-                    "sessionId": { "type": "string", "description": "Target a specific Figma file/tab when multiple are connected. Omit to auto-select." }
+                    "sessionId": { "type": "string", "description": "Target a specific Figma file/tab when multiple are connected. Omit when exactly one tab is connected; with several tabs an exact sessionId is required (automatic tab switching is disabled)." }
                 },
                 "required": ["operation"]
             }),
@@ -85,7 +85,7 @@ Other operations. Nodes: get_selection, read_nodes (flat raw records; fields, ex
                     },
                     "sessionId": {
                         "type": "string",
-                        "description": "Target a specific Figma file/tab when multiple are connected. Omit to auto-select."
+                        "description": "Target a specific Figma file/tab when multiple are connected. Omit when exactly one tab is connected; with several tabs an exact sessionId is required (automatic tab switching is disabled)."
                     }
                 },
                 "required": ["code"]
@@ -235,6 +235,8 @@ Other operations. Nodes: get_selection, read_nodes (flat raw records; fields, ex
 /// (figma_index, figma_get_tokens, ...) are not listed but still dispatch unchanged.
 pub fn route(name: &str, args: &mut serde_json::Value) -> String {
     let field = |key: &str| args[key].as_str().map(str::to_string);
+    // nodeIds/queries fan out inside figma_read; each item is routed on its own there.
+    if name == "figma_read" && (args["nodeIds"].is_array() || args["queries"].is_array()) { return name.to_string(); }
     let internal = match (name, field("operation").or_else(|| field("task")).or_else(|| field("only")).or_else(|| field("target")).as_deref()) {
         ("figma_status", Some(action @ ("start" | "end" | "list"))) => { args["action"] = json!(action); "figma_task" }
         ("figma_read", Some("inspect_node")) => "figma_inspect_node",
@@ -292,6 +294,9 @@ mod tests {
             ("figma_to_code", json!({"target": "project"}), "figma_scaffold_project"),
             ("figma_to_code", json!({"target": "component"}), "figma_to_code"),
             ("figma_index", json!({"operation": "status"}), "figma_index"),
+            ("figma_read", json!({"operation": "inspect_node", "nodeIds": ["1:1"]}), "figma_read"),
+            ("figma_read", json!({"operation": "subtree", "nodeIds": ["1:1"]}), "figma_read"),
+            ("figma_read", json!({"operation": "search_nodes", "queries": ["a"]}), "figma_read"),
         ];
         for (name, mut args, expected) in cases {
             assert_eq!(route(name, &mut args), expected, "{name} {args}");

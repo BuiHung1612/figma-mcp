@@ -20,8 +20,18 @@
 - A segment colour that is still a `var()` in multi-style text is dropped instead of emitting an undefined variable.
 - `framework: react-tailwind` is rejected for components (it is for target=project); `sharedDir` needs html.
 
+
+### Changed / Removed (breaking)
+- `figma_to_code` no longer emits `react-shadcn`, `vue-tailwind`, `react-native`, `swiftui` or `clean-spec`; use `react-tailwind` or `html`. `target: "project"` supports those two as well.
+
 ### Fixed
 - One component set with duplicate variants ("Component set for node has existing errors") no longer fails reading every frame that uses it.
+- Batch and `nodeIds` fan-out route every item like a standalone call (subtree, typography, search_*, rules, index_status, inspect_node with `nodeIds`), run at most 6 at a time, ignore item-level `sessionId`/`taskId`, and write one file per node with `outputPath`. Exports and refresh cannot be batched.
+- Tab locks are per Figma document, so two tabs of one file no longer run together; `op`/`action`/`command` aliases and every exporting operation take the tab exclusively.
+- The `# MODES` line now appears for real `get_spec` data, including a semantic variable that aliases a mode-dependent primitive. `# TRUNCATED` flags outlines cut by the plugin's 50000-node budget; an expired cursor restarts the read once and the plugin keeps 64 cursors.
+- Token export: colliding names across collections are prefixed with the collection name, a collection without the requested mode falls back to its defaults (noted in diagnostics), and `get_variables` reports `ambiguousTokens` instead of keeping the last collection's value.
+- `export_assets` requires a `nodeId` or selection and caps traversal; `get_local_components` returns `partial: true` at a 40s budget; the plugin queue waits for a running handler.
+- `figma_verify_ui` counts text with `<br>`/inline children and knows Demi/Demi Bold/Book weights.
 
 ## [10.2.0] — 2026-12-09
 

@@ -306,31 +306,72 @@ function resolveBoundVariable(map, varId, modes, noDefault) {
   if (!v) return null;
   var out = { id: varId, name: v.name, type: v.resolvedType };
   // Same token name can hold different numbers per mode (radius-8: Website 8, Mobile 6).
-  // Report the mode when it is not the collection default, with the default value for contrast.
-  var usedMode = variableModeId(map, v, modes);
-  var defMode = map.defaultModes[v.variableCollectionId];
-  if (!noDefault && usedMode !== undefined && defMode && usedMode !== defMode) {
-    out.mode = map.modeNames[usedMode] || usedMode;
-    var base = resolveBoundVariable(map, varId, null, true);
-    if (base && base.value !== undefined) out.defaultValue = base.value;
+  // Report the first non-default mode along the alias chain (a semantic token in a
+  // single-mode collection can alias a primitive whose collection is in Mobile), with the
+  // default value for contrast.
+  var shifted = null;
+  function finish() {
+    if (shifted !== null) {
+      out.mode = shifted;
+      var base = resolveBoundVariable(map, varId, null, true);
+      if (base && base.value !== undefined) out.defaultValue = base.value;
+    }
+    return out;
   }
   var cur = v, seen = {};
   for (var d = 0; d < 8 && cur && !seen[cur.id]; d++) {
     seen[cur.id] = true;
+    if (!noDefault && shifted === null) {
+      var usedMode = variableModeId(map, cur, modes);
+      var defMode = map.defaultModes[cur.variableCollectionId];
+      if (usedMode !== undefined && defMode && usedMode !== defMode) shifted = map.modeNames[usedMode] || usedMode;
+    }
     var val = variableModeValue(map, cur, modes);
     if (val && typeof val === "object" && val.type === "VARIABLE_ALIAS") {
       cur = map.raw[val.id];
       if (cur === undefined) out.pending = true; // alias target not fetched yet
-      if (!cur) return out;
+      if (!cur) return finish();
       if (!out.aliasTarget) out.aliasTarget = cur.name;
       out.primitiveName = cur.name;
       continue;
     }
     if (val && typeof val === "object" && "r" in val && "g" in val && "b" in val) out.value = rgbToHex(val, val.a);
     else if (val !== undefined && val !== null) out.value = val;
-    return out;
+    return finish();
   }
-  return out;
+  return finish();
+}
+
+// Outline path: read_nodes copies raw boundVariables ({type,id}). Replace each binding whose
+// resolved mode is not the collection default with a copy that carries name, value, mode and
+// defaultValue, so the outline can print its "# MODES" line. records: [{ info, modes }].
+async function enrichBoundVariableModes(records) {
+  if (!records.length) return;
+  var map = await buildVariableResolverMapAsync();
+  var ids = {};
+  records.forEach(function(r) {
+    Object.keys(r.info.boundVariables).forEach(function(k) {
+      [].concat(r.info.boundVariables[k]).forEach(function(b) { if (b && b.id) ids[b.id] = true; });
+    });
+  });
+  await ensureVariablesAsync(map, Object.keys(ids));
+  records.forEach(function(r) {
+    var enriched = {};
+    Object.keys(r.info.boundVariables).forEach(function(k) {
+      var binding = r.info.boundVariables[k];
+      var list = [].concat(binding).map(function(b) {
+        if (!b || !b.id) return b;
+        var res = resolveBoundVariable(map, b.id, r.modes);
+        if (!res || !res.mode) return b;
+        var entry = { type: b.type, id: b.id, name: res.name, mode: res.mode };
+        if (res.value !== undefined) entry.value = res.value;
+        if (res.defaultValue !== undefined) entry.defaultValue = res.defaultValue;
+        return entry;
+      });
+      enriched[k] = Array.isArray(binding) ? list : list[0];
+    });
+    r.info.boundVariables = enriched;
+  });
 }
 
 function nodeVariableModes(node) {

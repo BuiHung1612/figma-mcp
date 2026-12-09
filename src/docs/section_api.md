@@ -303,7 +303,7 @@ figma_read({ operation: "get_css", nodeId: "89:393" })
 **Design-to-code:**
 ```js
 figma_prepare_design({ nodeId: "89:393" })               // screenshot, all text, icons, matched components
-figma_to_code({ nodeId: "89:393", framework: "clean-spec" })  // token-pruned spec for prompting
+figma_to_code({ nodeId: "89:393", framework: "html" })  // or "react-tailwind"
 figma_read({ operation: "get_component_map", nodeId: "89:393" })
 // → instances with componentSetName, variantLabel, suggestedImport path
 figma_read({ operation: "get_unmapped_components", nodeId: "89:393" })

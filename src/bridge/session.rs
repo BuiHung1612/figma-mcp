@@ -80,7 +80,6 @@ pub struct Session {
     pub node_revision: u64,
     pub resync_requested: bool,
     pub cache_revision: u64,
-    pub tool_lock: Arc<tokio::sync::RwLock<()>>,
     pub id: String,
     pub file_name: String,
     /// When the WebSocket last closed; keeps the session alive for SESSION_EXPIRE_MS after a
@@ -115,7 +114,6 @@ impl Session {
             node_revision: 0,
             resync_requested: false,
             cache_revision: 0,
-            tool_lock: Arc::new(tokio::sync::RwLock::new(())),
             id,
             file_name: file_name.unwrap_or_else(|| "unknown".to_string()),
             disconnected_at: 0,

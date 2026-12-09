@@ -249,13 +249,23 @@ async fn html_with_assets(bridge: &BridgeHandle, context: &Value, session_id: Op
     Ok(if notes.is_empty() { html } else { html.replacen("</head>", &format!("<!-- figma_to_code: {} -->\n</head>", comment_safe(&notes.join("; "))), 1) })
 }
 
+/// The operation name of a figma_read call; the same alias set the router and handler accept.
+pub(super) fn read_operation(args: &Value) -> Option<&str> {
+    ["operation", "op", "action", "command"].iter().find_map(|key| args[*key].as_str())
+}
+
+/// Operations that export (move the viewport and render); never batched, always exclusive.
+pub(super) fn is_exporting_operation(op: &str) -> bool {
+    matches!(op, "screenshot" | "export_image" | "export_svg" | "export_node" | "exportNode" | "export_assets" | "export_icons")
+}
+
 /// Whether a tool call may run beside other reads. Names are the internal ones `route` produced.
-/// zoomIcons exports PNGs (moves the viewport), so it is exclusive even inside a batch.
+/// Exports, refresh and zoomIcons (PNG exports) take the tab exclusively, also inside a batch.
 fn shares_tab(tool: &str, args: &Value) -> bool {
-    let moves_viewport = |a: &Value| matches!(a["operation"].as_str(), Some("screenshot" | "export_image" | "export_svg")) || a["zoomIcons"] == true;
+    let exclusive = |a: &Value| read_operation(a).is_some_and(|op| is_exporting_operation(op) || op == "refresh") || a["zoomIcons"] == true;
     match tool {
-        "figma_read" => !moves_viewport(args) && !args["operations"].as_array().is_some_and(|ops| ops.iter().any(moves_viewport)),
-        "figma_index" => args["operation"].as_str() != Some("refresh"),
+        "figma_read" => !exclusive(args) && !args["operations"].as_array().is_some_and(|ops| ops.iter().any(exclusive)),
+        "figma_index" => !exclusive(args),
         // figma_to_code exports SVG/PNG assets, which touches the viewport: exclusive.
         "figma_inspect_node" | "figma_rules" | "figma_get_tokens" | "figma_verify_ui" | "figma_match_components" => true,
         _ => false,
@@ -395,6 +405,10 @@ pub async fn run_mcp_server(bridge: BridgeHandle) -> Result<(), Box<dyn std::err
 }
 
 async fn handle_tool_call(bridge: BridgeHandle, mut params: Option<Value>) -> ToolResult {
+    // op/action/command are accepted for figma_read; normalise once so routing and locking agree.
+    if let Some(p) = params.as_mut().filter(|p| p["name"] == "figma_read" && p["arguments"].is_object()) {
+        if let Some(op) = read_operation(&p["arguments"]).map(str::to_owned) { p["arguments"]["operation"] = json!(op); }
+    }
     let name = params.as_ref().and_then(|p| p["name"].as_str()).unwrap_or("invalid").to_string();
     let key = crate::mcp::tools::usage_key(&name, &params.as_ref().map_or(Value::Null, |p| p["arguments"].clone()));
     // The daemon routes; a proxy forwards the public call so usage is counted under its public name.
@@ -629,49 +643,7 @@ async fn handle_tool_call_inner(bridge: BridgeHandle, params: Option<Value>) -> 
             }
         }
 
-        "figma_inspect_node" => {
-            let session_id = args.get("sessionId").and_then(|v| v.as_str());
-            if !bridge.is_plugin_connected(session_id).await {
-                return ToolResult::error("Figma plugin not connected. Run the 'Figma Rust MCP Bridge' plugin in Figma Desktop first.");
-            }
-
-            let mut node_id = args.get("nodeId")
-                .or_else(|| args.get("id"))
-                .or_else(|| args.get("node_id"))
-                .or_else(|| args.get("targetId"))
-                .or_else(|| args.get("target_id"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let node_name = args.get("nodeName")
-                .or_else(|| args.get("name"))
-                .or_else(|| args.get("node_name"))
-                .and_then(|v| v.as_str());
-
-            // If neither nodeId nor nodeName is passed, fallback to currently active selection ID
-            if node_id.is_none() && node_name.is_none() {
-                if let BridgeHandle::Direct(ref state) = bridge {
-                    if let Some(active_sel) = state.get_active_selection(session_id).await {
-                        if let Some(first_sel) = active_sel.selection.first() {
-                            if let Some(id) = first_sel.get("id").and_then(|v| v.as_str()) {
-                                node_id = Some(id.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mut op_params = json!({"depth":0,"fields":["geometry","content","text","style","layout","tokens","component"]});
-            if let Some(ref nid) = node_id { op_params["id"] = json!(nid); }
-            if let Some(nname) = node_name { op_params["name"] = json!(nname); }
-            for key in ["fields","depth","limit","includeHidden","expandInstances"] {
-                if let Some(value) = args.get(key) { op_params[key] = value.clone(); }
-            }
-
-            match bridge.send_operation("read_nodes", op_params, session_id).await {
-                Ok(data) => ToolResult::text(crate::mcp::semantic_optimizer::compress_tree(&data, args["detail"].as_str() != Some("full")).to_string()),
-                Err(e) => ToolResult::error(e),
-            }
-        }
+        "figma_inspect_node" => read_tools::inspect_node(bridge, args).await,
 
         "figma_export_asset" => {
             let session_id = args.get("sessionId").and_then(|v| v.as_str());
@@ -949,6 +921,14 @@ mod tests {
         assert!(!shares_tab("figma_read", &json!({"operation":"screenshot"})));
         assert!(!shares_tab("figma_write", &json!({})));
         assert!(!shares_tab("figma_to_code", &json!({})));
+        // Aliases and every exporting operation are exclusive, alone or inside a batch.
+        for op in ["export_node", "exportNode", "export_assets", "export_icons", "export_image", "refresh"] {
+            assert!(!shares_tab("figma_read", &json!({"op": op})), "{op}");
+            assert!(!shares_tab("figma_read", &json!({"action": op})), "{op}");
+            assert!(!shares_tab("figma_read", &json!({"operation":"batch","operations":[{"command": op}]})), "{op}");
+        }
+        assert!(!shares_tab("figma_index", &json!({"operation":"refresh"})));
+        assert!(shares_tab("figma_read", &json!({"op":"get_spec"})));
     }
 
     #[tokio::test]

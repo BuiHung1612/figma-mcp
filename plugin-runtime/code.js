@@ -1389,31 +1389,72 @@ function resolveBoundVariable(map, varId, modes, noDefault) {
   if (!v) return null;
   var out = { id: varId, name: v.name, type: v.resolvedType };
   // Same token name can hold different numbers per mode (radius-8: Website 8, Mobile 6).
-  // Report the mode when it is not the collection default, with the default value for contrast.
-  var usedMode = variableModeId(map, v, modes);
-  var defMode = map.defaultModes[v.variableCollectionId];
-  if (!noDefault && usedMode !== undefined && defMode && usedMode !== defMode) {
-    out.mode = map.modeNames[usedMode] || usedMode;
-    var base = resolveBoundVariable(map, varId, null, true);
-    if (base && base.value !== undefined) out.defaultValue = base.value;
+  // Report the first non-default mode along the alias chain (a semantic token in a
+  // single-mode collection can alias a primitive whose collection is in Mobile), with the
+  // default value for contrast.
+  var shifted = null;
+  function finish() {
+    if (shifted !== null) {
+      out.mode = shifted;
+      var base = resolveBoundVariable(map, varId, null, true);
+      if (base && base.value !== undefined) out.defaultValue = base.value;
+    }
+    return out;
   }
   var cur = v, seen = {};
   for (var d = 0; d < 8 && cur && !seen[cur.id]; d++) {
     seen[cur.id] = true;
+    if (!noDefault && shifted === null) {
+      var usedMode = variableModeId(map, cur, modes);
+      var defMode = map.defaultModes[cur.variableCollectionId];
+      if (usedMode !== undefined && defMode && usedMode !== defMode) shifted = map.modeNames[usedMode] || usedMode;
+    }
     var val = variableModeValue(map, cur, modes);
     if (val && typeof val === "object" && val.type === "VARIABLE_ALIAS") {
       cur = map.raw[val.id];
       if (cur === undefined) out.pending = true; // alias target not fetched yet
-      if (!cur) return out;
+      if (!cur) return finish();
       if (!out.aliasTarget) out.aliasTarget = cur.name;
       out.primitiveName = cur.name;
       continue;
     }
     if (val && typeof val === "object" && "r" in val && "g" in val && "b" in val) out.value = rgbToHex(val, val.a);
     else if (val !== undefined && val !== null) out.value = val;
-    return out;
+    return finish();
   }
-  return out;
+  return finish();
+}
+
+// Outline path: read_nodes copies raw boundVariables ({type,id}). Replace each binding whose
+// resolved mode is not the collection default with a copy that carries name, value, mode and
+// defaultValue, so the outline can print its "# MODES" line. records: [{ info, modes }].
+async function enrichBoundVariableModes(records) {
+  if (!records.length) return;
+  var map = await buildVariableResolverMapAsync();
+  var ids = {};
+  records.forEach(function(r) {
+    Object.keys(r.info.boundVariables).forEach(function(k) {
+      [].concat(r.info.boundVariables[k]).forEach(function(b) { if (b && b.id) ids[b.id] = true; });
+    });
+  });
+  await ensureVariablesAsync(map, Object.keys(ids));
+  records.forEach(function(r) {
+    var enriched = {};
+    Object.keys(r.info.boundVariables).forEach(function(k) {
+      var binding = r.info.boundVariables[k];
+      var list = [].concat(binding).map(function(b) {
+        if (!b || !b.id) return b;
+        var res = resolveBoundVariable(map, b.id, r.modes);
+        if (!res || !res.mode) return b;
+        var entry = { type: b.type, id: b.id, name: res.name, mode: res.mode };
+        if (res.value !== undefined) entry.value = res.value;
+        if (res.defaultValue !== undefined) entry.defaultValue = res.defaultValue;
+        return entry;
+      });
+      enriched[k] = Array.isArray(binding) ? list : list[0];
+    });
+    r.info.boundVariables = enriched;
+  });
 }
 
 function nodeVariableModes(node) {
@@ -4742,12 +4783,16 @@ handlers.get_design_context = async function(params) {
 
   // Same rule as sanitize_token_name in src/mcp/tokens.rs, so var(--x) here
   // matches the custom properties figma_to_code target=tokens exports.
+  // Limitation: the Rust exporter may prepend a user-chosen prefix (prefix=) or a collection
+  // name for colliding names; this reader cannot know either, so var(--x) is exact only for
+  // an unprefixed export.
+  var keepChar;
+  try { var keepRe = new RegExp("[\\p{L}\\p{N}]", "u"); keepChar = function(ch) { return keepRe.test(ch); }; }
+  catch (e) { keepChar = function(ch) { return /[0-9]/.test(ch) || ch.toLowerCase() !== ch.toUpperCase(); }; }
   function tokenCssName(name) {
     var s = String(name).trim().replace(/[\/ _.]/g, "-"), out = "";
-    for (var ci = 0; ci < s.length; ci++) {
-      var ch = s.charAt(ci);
-      if (ch === "-" || /[0-9]/.test(ch) || ch.toLowerCase() !== ch.toUpperCase()) out += ch;
-    }
+    // for..of walks code points so astral letters are not split into surrogates.
+    for (var ch of s) { if (ch === "-" || keepChar(ch)) out += ch; }
     return out.replace(/^-+|-+$/g, "").toLowerCase();
   }
 
@@ -5168,9 +5213,14 @@ handlers.get_styles = async function() {
 handlers.get_local_components = async function() {
   var comps = [], sets = [];
   var pages = figma.root.children || [];
+  // loadAsync on every page can outlast the 60s operation timeout on a big file; stop at a
+  // budget and return what was found, flagged partial, instead of timing out with nothing.
+  var deadline = Date.now() + 40000, partial = false, pagesScanned = 0;
   for (var pi = 0; pi < pages.length; pi++) {
+    if (Date.now() > deadline) { partial = true; break; }
     var page = pages[pi];
     if (typeof page.loadAsync === "function") await page.loadAsync();
+    pagesScanned++;
     // Cursor stack avoids recursion and copying all descendants at once.
     var stack = [{ children: page.children || [], next: 0 }];
     var visited = 0, sliceStart = Date.now();
@@ -5189,9 +5239,11 @@ handlers.get_local_components = async function() {
       if (++visited % 100 === 0 || Date.now() - sliceStart >= 8) {
         await yieldToUI(0);
         sliceStart = Date.now();
+        if (Date.now() > deadline) { partial = true; break; }
       }
     }
     await yieldToUI(0);
+    if (partial) break;
   }
 
   function readPropertyDefinitions(n) {
@@ -5253,6 +5305,9 @@ handlers.get_local_components = async function() {
     components: componentList,
     componentSets: componentSets,
     total: componentList.length + componentSets.length,
+    partial: partial || undefined,
+    pagesScanned: partial ? pagesScanned : undefined,
+    pagesTotal: partial ? pages.length : undefined,
   };
 };
 
@@ -5314,10 +5369,22 @@ handlers.get_variables = async function() {
     var resolvedTokensMap = {};
     var resolvedTokensByMode = {}; // modeName -> { variable: value }, so Mobile frames are not read with Website values
     var diagnostics = [];
+    // Two collections may define the same bare name with different values; these maps are keyed
+    // by bare name, so such names are dropped from every map and reported as ambiguousTokens.
+    var tokenOwner = {}, ambiguous = {};
+    function putToken(target, scope, col, name, value) {
+      var key = scope + "\u0000" + name;
+      if (Object.prototype.hasOwnProperty.call(target, name)) {
+        if (tokenOwner[key] !== col.id && JSON.stringify(target[name]) !== JSON.stringify(value)) ambiguous[name] = true;
+        return;
+      }
+      target[name] = value;
+      tokenOwner[key] = col.id;
+    }
     function byMode(col, modeId, name, value) {
       var m = col.modes.filter(function(x) { return x.modeId === modeId; })[0];
       if (!m) return;
-      (resolvedTokensByMode[m.name] = resolvedTokensByMode[m.name] || {})[name] = value;
+      putToken(resolvedTokensByMode[m.name] = resolvedTokensByMode[m.name] || {}, m.name, col, name, value);
     }
     for (var cacheId in varsById) variableCache.set(cacheId, varsById[cacheId]);
 
@@ -5335,7 +5402,7 @@ handlers.get_variables = async function() {
             if (val && typeof val === "object" && "r" in val && "g" in val && "b" in val) {
               var hexVal = rgbToHex(val, val.a);
               values[modeId] = hexVal;
-              if (modeId === col.defaultModeId) resolvedTokensMap[v.name] = hexVal;
+              if (modeId === col.defaultModeId) putToken(resolvedTokensMap, "", col, v.name, hexVal);
               byMode(col, modeId, v.name, hexVal);
             } else if (val && typeof val === "object" && val.type === "VARIABLE_ALIAS" && val.id) {
               var modeName = col.modes.filter(function(m) { return m.modeId === modeId; })[0];
@@ -5354,11 +5421,11 @@ handlers.get_variables = async function() {
                 resolvedValue: finalHexOrVal,
               };
               if (finalHexOrVal === null || finalHexOrVal === undefined) diagnostics.push({ variableId: v.id, modeId: modeId, message: "Unresolved alias " + val.id });
-              if (modeId === col.defaultModeId && finalHexOrVal !== null && finalHexOrVal !== undefined) resolvedTokensMap[v.name] = finalHexOrVal;
+              if (modeId === col.defaultModeId && finalHexOrVal !== null && finalHexOrVal !== undefined) putToken(resolvedTokensMap, "", col, v.name, finalHexOrVal);
               if (finalHexOrVal !== null && finalHexOrVal !== undefined) byMode(col, modeId, v.name, finalHexOrVal);
             } else {
               values[modeId] = val;
-              if (modeId === col.defaultModeId && val !== undefined && val !== null) resolvedTokensMap[v.name] = val;
+              if (modeId === col.defaultModeId && val !== undefined && val !== null) putToken(resolvedTokensMap, "", col, v.name, val);
               if (val !== undefined && val !== null) byMode(col, modeId, v.name, val);
             }
           }
@@ -5389,7 +5456,12 @@ handlers.get_variables = async function() {
   stalledVariableLookups.splice(0).forEach(function(label) {
     diagnostics.push({ message: "Figma did not answer " + label + " within 2s; value left unresolved" });
   });
-  return { schemaVersion: 2, collections: collections, resolvedTokens: resolvedTokensMap, resolvedTokensByMode: resolvedTokensByMode, diagnostics: diagnostics };
+  var ambiguousTokens = Object.keys(ambiguous).sort();
+  ambiguousTokens.forEach(function(name) {
+    delete resolvedTokensMap[name];
+    for (var modeKey in resolvedTokensByMode) delete resolvedTokensByMode[modeKey][name];
+  });
+  return { schemaVersion: 2, collections: collections, resolvedTokens: resolvedTokensMap, resolvedTokensByMode: resolvedTokensByMode, ambiguousTokens: ambiguousTokens, diagnostics: diagnostics };
 };
 
 handlers.get_variable_tokens = handlers.get_variables;
@@ -5413,12 +5485,15 @@ handlers.getUnmappedComponents = handlers.get_unmapped_components;
 handlers.export_assets = async function(params) {
   var id = params ? (params.id || params.nodeId) : null;
   var targetNode = null;
-  if (id) targetNode = await findNodeByIdAsync(id);
-  if (!targetNode) {
+  if (id) {
+    targetNode = await findNodeByIdAsync(id);
+    if (!targetNode) throw new Error("Node " + id + " not found");
+  } else {
     var sel = figma.currentPage.selection;
-    targetNode = sel && sel.length > 0 ? sel[0] : figma.currentPage;
+    // Walking the whole page synchronously can freeze Figma on a large file; ask for a frame.
+    if (!sel || !sel.length) throw new Error("export_assets needs a nodeId or a selected frame; it does not scan the whole page");
+    targetNode = sel[0];
   }
-  if (!targetNode) throw new Error("No node found to export assets from");
 
   var icons = [];
   var images = [];
@@ -5487,8 +5562,10 @@ handlers.export_assets = async function(params) {
   }
 
   var nodesToInspect = [];
+  var ASSET_VISIT_CAP = 20000, assetVisited = 0, assetWalkTruncated = false;
   function collectAssetNodes(nd, depth) {
     if (!nd || nd.visible === false || depth > 20) return;
+    if (++assetVisited > ASSET_VISIT_CAP) { assetWalkTruncated = true; return; }
     if (isVectorIcon(nd)) {
       nodesToInspect.push({ node: nd, kind: "icon" });
       return;
@@ -5566,7 +5643,8 @@ handlers.export_assets = async function(params) {
     totalImages: images.length,
     inspected: exportLimit,
     discovered: nodesToInspect.length,
-    truncated: nodesToInspect.length > exportLimit,
+    truncated: nodesToInspect.length > exportLimit || assetWalkTruncated,
+    traversalTruncated: assetWalkTruncated || undefined,
     failures: failures,
     icons: icons,
     images: images
@@ -7110,7 +7188,7 @@ handlers.read_nodes = async function(params) {
       stack: [{ children: roots, next: 0, depth: 0, parentId: root === page || !root.parent || root.parent.type === "PAGE" ? null : root.parent.id }] };
   }
   if (state.pageId !== figma.currentPage.id || state.revision !== nodeRevision) throw new Error("Cursor expired after a page or document change");
-  var nodes = [], instances = [], bytes = 0, byteLimitReached = false;
+  var nodes = [], instances = [], boundRecords = [], bytes = 0, byteLimitReached = false;
   while (state.stack.length && nodes.length < limit && state.visited < 50000 && !byteLimitReached) {
     var started = Date.now();
     withInstanceVisibility(state.options.includeHidden, function() {
@@ -7129,6 +7207,7 @@ handlers.read_nodes = async function(params) {
         bytes += size;
         nodes.push(info);
         state.visited++;
+        if (info.boundVariables && typeof info.boundVariables === "object") boundRecords.push({ info: info, modes: nodeVariableModes(node) });
         if (node.type === "INSTANCE" && state.options.fields.indexOf("component") !== -1) instances.push({ info: info, node: node });
         if (children.length && cursor.depth < state.options.depth) {
           state.stack.push({ children: children, next: 0, depth: cursor.depth + 1, parentId: node.id });
@@ -7143,13 +7222,14 @@ handlers.read_nodes = async function(params) {
   while (state.stack.length && state.stack[state.stack.length - 1].next >= state.stack[state.stack.length - 1].children.length) state.stack.pop();
   var componentResolution = instances.length ? await resolveInstanceComponents(instances) : null;
   if (state.pageId !== figma.currentPage.id || state.revision !== nodeRevision) throw new Error("Document changed during read; retry read_nodes");
+  if (boundRecords.length) { try { await enrichBoundVariableModes(boundRecords); } catch (e) {} }
   var names = state.options.names ? await resolveReferenceNames(nodes) : undefined;
   var nextCursor = null;
   if (state.stack.length && state.visited < 50000) {
     nextCursor = "nodes:" + (++nodeReadSequence);
     nodeReadCursors.set(nextCursor, state);
-    // ponytail: keep 16 in-flight traversals; clients restart older cursors if evicted.
-    if (nodeReadCursors.size > 16) nodeReadCursors.delete(nodeReadCursors.keys().next().value);
+    // A 30-frame outline fan-out holds one cursor per frame; clients also restart once on "Cursor expired".
+    if (nodeReadCursors.size > 64) nodeReadCursors.delete(nodeReadCursors.keys().next().value);
   }
   return { schemaVersion: 4, pageId: state.pageId, revision: state.revision, scope: state.options,
     nodes: nodes, nextCursor: nextCursor, complete: !state.stack.length, totalRead: state.visited,
@@ -7783,19 +7863,27 @@ function requestWatchdogMs(request) {
   return op === "screenshot" || op === "scan_design" || op === "export_image" || op === "batch" ? 90000 : 60000;
 }
 
+var HUNG_GRACE_MS = 60000;
 var pluginRequestTail = Promise.resolve();
 figma.ui.onmessage = function(request) {
   // A hot reload must not wait behind a stuck request: it is the way out of one.
   if (request && request.type === "EVAL_MAIN_CODE") return handlePluginRequest(request);
   var result = pluginRequestTail.then(function() {
     return new Promise(function(resolve, reject) {
+      var grace;
+      // Past the bridge timeout the handler may still be mid-way through Figma API calls, so the
+      // next request waits for it to settle; only a handler still silent after the grace period
+      // is declared hung and the queue moves on.
       var watchdog = setTimeout(function() {
-        console.warn("[figma-rust-mcp] " + (request && request.operation) + " still running after bridge timeout; continuing queue");
-        resolve();
+        console.warn("[figma-rust-mcp] " + (request && request.operation) + " still running after bridge timeout; holding the queue until it settles");
+        grace = setTimeout(function() {
+          console.warn("[figma-rust-mcp] " + (request && request.operation) + " is hung; continuing queue");
+          resolve();
+        }, HUNG_GRACE_MS);
       }, requestWatchdogMs(request));
       handlePluginRequest(request).then(
-        function(v) { clearTimeout(watchdog); resolve(v); },
-        function(e) { clearTimeout(watchdog); reject(e); });
+        function(v) { clearTimeout(watchdog); clearTimeout(grace); resolve(v); },
+        function(e) { clearTimeout(watchdog); clearTimeout(grace); reject(e); });
     });
   });
   pluginRequestTail = result.catch(function() {});
