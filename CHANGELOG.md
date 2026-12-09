@@ -10,6 +10,16 @@
 - **`sharedDir`** (with an absolute `outputPath`): `tokens.css`, `fonts.css` and `assets/` (SVG/PNG, deduplicated by content) are written once and merged across calls; pages only link them, so a font or token is changed in one file. A frame page drops from ~370 KB to ~26 KB.
 
 ### Fixed (figma_to_code)
+- Shared `tokens.css`/`fonts.css` merges no longer delete hand edits: the tool writes only a `/* figma_to_code:begin */ ... end */` block (one `:root`, one rule per `.ff-*`) and keeps every other byte; an old unmarked file is migrated leniently (multi-declaration lines too) and anything unrecognised is kept.
+- Font classes for non-ASCII or punctuated names (`思源黑体`, `微软雅黑`) no longer collapse into one `ff-font`: such names get a stable hash, so the same family has the same class on every page.
+- Two concurrent writes of the same content into `assets/` no longer collide on a shared temp file; temp files are unique and removed on error.
+- A selected root frame with a photo background now exports its image fill and renders it as the background with its children kept.
+- A gradient over an image fill on a layer with children is no longer replaced by the image: both go into one `background:` in paint order.
+- A TEXT layer with an image paint stays text instead of becoming a PNG.
+- `tokens.css` no longer reports a changed value when only whitespace differs (`--a: 1px;` vs `--a:1px;`).
+- A childless TILE image no longer gets conflicting `bg-repeat bg-cover` classes.
+- Image scale modes FILL/FIT/TILE are honoured; a crop, transform, rotation or paint opacity that the original file cannot reproduce falls back to the rendered PNG (childless) or is listed in the head comment (layer with children).
+- With `sharedDir`, an image over 25 MB is left out with a note instead of failing the call, and the per-page token state is cleared even if generation panics.
 - An image fill under other layers (a hero photo with text on it) was dropped; it is now exported as the original image and becomes that layer's background with its children kept.
 - A padding or radius token was applied to the whole box when only one side/corner was bound to it; the plugin now reports a padding/radius token only when every side/corner is bound to the same variable. The wrap row gap no longer takes the item-gap token.
 - Exported icons, logos and image tiles now carry `data-node-id` like every other layer.

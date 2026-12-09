@@ -609,11 +609,15 @@ fn render_markup(node: &Value, out: &mut String, indent_level: usize, d: Dialect
     // Icons, logos and image fills are the real exported SVG / PNG, never a coloured box.
     let has_children = node["children"].as_array().is_some_and(|c| !c.is_empty());
     let asset = node["id"].as_str().and_then(|id| assets.get(id));
-    // An image fill under children is a background: the layer keeps its children and carries the image.
+    // An image under children is a background: the layer keeps its children and carries the image,
+    // layered with its gradients in paint order in ONE `background:` (a second declaration, or an
+    // inline background-image, would replace the class gradient).
     let mut fill_style = String::new();
-    if let (Some(Asset::Image(uri)), true) = (asset, has_children) {
-        if !classes.iter().any(|c| c.starts_with("bg-cover") || c.starts_with("bg-contain") || c.starts_with("bg-repeat")) { classes.push("bg-cover bg-center".into()); }
-        fill_style = format!(" style=\"background-image:url('{uri}')\"");
+    if let Some(Asset::Image(uri)) = asset {
+        classes.retain(|c| !(c.starts_with("bg-cover") || c.starts_with("bg-contain") || c.starts_with("bg-repeat") || c.starts_with("[background:")));
+        // A childless layer is its rendered picture (everything already in it); otherwise the original image.
+        let layers = if has_children { background_layers(node, uri) } else { image_layer(&Value::Null, uri) };
+        fill_style = format!(" style=\"background:{layers}\"");
     }
     let data_id = match (d, node["id"].as_str()) {
         (Dialect::Html, Some(id)) => format!(" data-node-id=\"{}\"", escape_text(id, d).replace('"', "&quot;")),
@@ -635,9 +639,8 @@ fn render_markup(node: &Value, out: &mut String, indent_level: usize, d: Dialect
                 let inner = match asset { Asset::SvgFile(path) => format!("<img src=\"{path}\" alt=\"\" class=\"block w-full h-full\">"), Asset::Svg(svg) => svg.clone(), Asset::Image(_) => String::new() };
                 out.push_str(&format!("{indent}<div {attr}=\"{}\"{data_id}>{inner}</div>\n", classes.join(" ")));
             }
-            Asset::Image(uri) => {
-                if !classes.iter().any(|c| c.starts_with("bg-cover") || c.starts_with("bg-contain")) { classes.push("bg-cover bg-center".into()); }
-                out.push_str(&format!("{indent}<div {attr}=\"{}\" style=\"background-image:url('{uri}')\"{data_id}></div>\n", classes.join(" ")));
+            Asset::Image(_) => {
+                out.push_str(&format!("{indent}<div {attr}=\"{}\"{data_id}{fill_style}></div>\n", classes.join(" ")));
             }
         }
         return;
@@ -667,6 +670,44 @@ fn render_markup(node: &Value, out: &mut String, indent_level: usize, d: Dialect
     } else {
         out.push_str(&format!("{indent}<{tag}{attrs}></{tag}>\n"));
     }
+}
+
+/// The visible IMAGE paint that is drawn (the topmost one).
+fn top_image(node: &Value) -> Option<&Value> {
+    node["paintData"].as_array()?.iter().rfind(|p| p["type"] == "IMAGE" && p["visible"] != false)
+}
+
+/// Whether the original image file drawn as `cover`/`contain`/`repeat` reproduces the paint. A crop,
+/// an image transform, a rotation, a paint opacity or a scaled tile cannot be done from the bytes alone.
+fn image_exact(p: &Value) -> bool {
+    let mode = p["scaleMode"].as_str().unwrap_or("FILL");
+    matches!(mode, "FILL" | "FIT" | "TILE")
+        && p["imageTransform"].is_null()
+        && p["rotation"].as_f64().is_none_or(|r| r.abs() < 0.01)
+        && p["opacity"].as_f64().is_none_or(|o| o > 0.999)
+        && (mode != "TILE" || p["scalingFactor"].as_f64().is_none_or(|f| (f - 1.0).abs() < 0.001))
+}
+
+/// One CSS background layer for the original image under the paint's scale mode.
+fn image_layer(paint: &Value, uri: &str) -> String {
+    match paint["scaleMode"].as_str() {
+        Some("FIT") => format!("url('{uri}') center/contain no-repeat"),
+        Some("TILE") => format!("url('{uri}') 0 0/auto repeat"),
+        _ => format!("url('{uri}') center/cover no-repeat"),
+    }
+}
+
+/// The `background` value of a layer with an image: its paints in paint order (CSS lists the top
+/// layer first), the image as `uri`, other image paints left out, unsupported paints dropped.
+fn background_layers(node: &Value, uri: &str) -> String {
+    let (width, height) = node_size(node);
+    let top = top_image(node);
+    let layers: Vec<String> = node["paintData"].as_array().into_iter().flatten().filter(|p| p["visible"] != false).rev().filter_map(|p| {
+        if p["type"] == "IMAGE" { return top.filter(|t| std::ptr::eq(*t, p)).map(|t| image_layer(t, uri)); }
+        let css = crate::mcp::tokens::paint_css(p, width, height).ok()?;
+        Some(if p["type"] == "SOLID" { format!("linear-gradient({css}, {css})") } else { css })
+    }).collect();
+    if layers.is_empty() { image_layer(&Value::Null, uri) } else { layers.join(", ") }
 }
 
 // ── Plain HTML Generator ─────────────────────────────────────────────────────
@@ -702,14 +743,14 @@ fn has_vector(node: &Value) -> bool {
 }
 
 /// Layers that must be exported instead of drawn from CSS: vector artwork (icons, logos) as SVG,
-/// childless image fills as PNG. Topmost layer only; the root frame itself is never an asset.
+/// childless image fills as PNG, the image fill of a layer with children (the root included).
 pub fn asset_targets(context: &Value) -> Vec<(String, AssetKind)> {
     fn walk(node: &Value, root: bool, out: &mut Vec<(String, AssetKind)>) {
         let (ty, id) = (node["type"].as_str().unwrap_or(""), node["id"].as_str());
-        if let (false, Some(id)) = (root || node["isMask"] == true, id) {
-            if VECTORS.contains(&ty) || (ty != "TEXT" && !padded_layout(node) && shape_only(node) && has_vector(node)) { out.push((id.to_string(), AssetKind::Svg)); return; }
-            let image = node["paintData"].as_array().into_iter().flatten().any(|p| p["type"] == "IMAGE" && p["visible"] != false);
-            if image {
+        if let (false, Some(id)) = (node["isMask"] == true, id) {
+            if !root && (VECTORS.contains(&ty) || (ty != "TEXT" && !padded_layout(node) && shape_only(node) && has_vector(node))) { out.push((id.to_string(), AssetKind::Svg)); return; }
+            // Text with an image paint stays text.
+            if ty != "TEXT" && top_image(node).is_some() {
                 if node["children"].as_array().is_none_or(|c| c.is_empty()) { out.push((id.to_string(), AssetKind::Image)); return; }
                 out.push((id.to_string(), AssetKind::Fill));
             }
@@ -718,6 +759,21 @@ pub fn asset_targets(context: &Value) -> Vec<(String, AssetKind)> {
     }
     let mut out = Vec::new();
     walk(&normalize_html(context), true, &mut out);
+    out
+}
+
+/// Head-comment notes for layers whose image (the original file, as a background) is drawn without
+/// the crop, transform, rotation or opacity the design has.
+pub fn fill_fidelity_notes(context: &Value) -> Vec<String> {
+    let fills: Vec<String> = asset_targets(context).into_iter().filter(|(_, k)| *k == AssetKind::Fill).map(|(id, _)| id).collect();
+    fn walk(node: &Value, fills: &[String], out: &mut Vec<String>) {
+        if let (Some(id), Some(p)) = (node["id"].as_str().filter(|id| fills.iter().any(|f| f == id)), top_image(node)) {
+            if !image_exact(p) { out.push(format!("{id}: image crop/transform/rotation/opacity ({}) was not reproduced; the original image is drawn instead", p["scaleMode"].as_str().unwrap_or("FILL"))); }
+        }
+        for c in node["children"].as_array().into_iter().flatten() { walk(c, fills, out); }
+    }
+    let mut out = Vec::new();
+    walk(&normalize_html(context), &fills, &mut out);
     out
 }
 
@@ -938,8 +994,75 @@ mod tests {
         assets.insert("1:1".into(), Asset::Image("assets/a%20b.jpg".into()));
         assets.insert("1:3".into(), Asset::SvgFile("assets/i.svg".into()));
         let html = generate_html_document(&ctx, &assets).unwrap();
-        assert!(html.contains("background-image:url('assets/a%20b.jpg')") && html.contains(">Hi<"), "{html}");
+        assert!(html.contains("style=\"background:url('assets/a%20b.jpg') center/cover no-repeat\"") && html.contains(">Hi<"), "{html}");
+        assert!(html.contains("data-node-id=\"1:2\""), "{html}");
+        assert_eq!(html.matches("bg-cover").count(), 0, "{html}");
         assert!(html.contains("<img src=\"assets/i.svg\"") && html.contains("data-node-id=\"1:3\"") && html.contains("data-node-id=\"1:1\""), "{html}");
+    }
+
+    fn hero(paints: Value, id: &str) -> Value {
+        json!({"type":"FRAME","name":"Hero","id":id,"size":{"width":100,"height":50},"paintData":paints,
+            "children":[{"type":"TEXT","id":"9:2","name":"T","characters":"Hi","text":{"content":"Hi"}}]})
+    }
+
+    #[test]
+    fn root_frame_image_fill_is_exported_and_keeps_children() {
+        let ctx = hero(json!([{"type":"IMAGE","imageHash":"h","visible":true}]), "0:1");
+        assert_eq!(asset_targets(&ctx), vec![("0:1".to_string(), AssetKind::Fill)]);
+        let mut assets = Assets::new();
+        assets.insert("0:1".into(), Asset::Image("assets/p.jpg".into()));
+        let html = generate_html_document(&ctx, &assets).unwrap();
+        assert!(html.contains("background:url('assets/p.jpg') center/cover no-repeat") && html.contains(">Hi<") && html.contains("data-node-id=\"0:1\""), "{html}");
+    }
+
+    #[test]
+    fn gradient_over_an_image_fill_is_layered_in_one_background() {
+        let grad = json!({"type":"GRADIENT_LINEAR","visible":true,"gradientTransform":[[0.0,1.0,0.0],[-1.0,0.0,1.0]],
+            "gradientStops":[{"position":0.0,"color":"rgba(0,0,0,0)","rgba":{"r":0,"g":0,"b":0,"a":0}},{"position":1.0,"color":"#000000","rgba":{"r":0,"g":0,"b":0,"a":1}}]});
+        let ctx = json!({"type":"FRAME","name":"P","id":"0:1","children":[hero(json!([{"type":"IMAGE","imageHash":"h","visible":true}, grad]), "1:1")]});
+        let mut assets = Assets::new();
+        assets.insert("1:1".into(), Asset::Image("assets/p.jpg".into()));
+        let html = generate_html_document(&ctx, &assets).unwrap();
+        let style = html.split("style=\"background:").nth(1).and_then(|s| s.split('"').next()).unwrap_or_default().to_string();
+        assert!(style.starts_with("linear-gradient(") && style.contains("url('assets/p.jpg')") && style.find("linear-gradient") < style.find("url("), "{style}");
+        assert!(!html.contains("[background:"), "{html}");
+    }
+
+    #[test]
+    fn text_with_an_image_paint_stays_text() {
+        let ctx = json!({"type":"FRAME","name":"P","id":"0:1","children":[
+            {"type":"TEXT","id":"1:1","name":"T","characters":"Sale","text":{"content":"Sale"},"paintData":[{"type":"IMAGE","imageHash":"h","visible":true}]}]});
+        assert!(asset_targets(&ctx).is_empty());
+        assert!(generate_html_document(&ctx, &Assets::new()).unwrap().contains(">Sale<"));
+    }
+
+    #[test]
+    fn childless_tile_image_has_no_conflicting_background_classes() {
+        let ctx = json!({"type":"FRAME","name":"P","id":"0:1","children":[
+            {"type":"RECTANGLE","id":"1:1","name":"Tile","size":{"width":50,"height":50},"paintData":[{"type":"IMAGE","imageHash":"h","scaleMode":"TILE"}]}]});
+        let mut assets = Assets::new();
+        assets.insert("1:1".into(), Asset::Image("assets/t.png".into()));
+        let html = generate_html_document(&ctx, &assets).unwrap();
+        assert!(!html.contains("bg-repeat") && !html.contains("bg-contain") && html.contains("url('assets/t.png') center/cover no-repeat"), "{html}");
+    }
+
+    #[test]
+    fn scale_modes_and_unreproducible_crops() {
+        let fit = hero(json!([{"type":"IMAGE","imageHash":"h","scaleMode":"FIT"}]), "1:1");
+        let tile = hero(json!([{"type":"IMAGE","imageHash":"h","scaleMode":"TILE"}]), "1:2");
+        let crop = hero(json!([{"type":"IMAGE","imageHash":"h","scaleMode":"CROP","imageTransform":[[1,0,0],[0,1,0]]}]), "1:3");
+        let ctx = json!({"type":"FRAME","name":"P","id":"0:1","children":[fit, tile, crop]});
+        let mut assets = Assets::new();
+        for (id, f) in [("1:1", "f"), ("1:2", "t"), ("1:3", "c")] { assets.insert(id.into(), Asset::Image(format!("assets/{f}.png"))); }
+        let html = generate_html_document(&ctx, &assets).unwrap();
+        assert!(html.contains("url('assets/f.png') center/contain no-repeat") && html.contains("url('assets/t.png') 0 0/auto repeat"), "{html}");
+        let notes = fill_fidelity_notes(&ctx);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("1:3:") && notes[0].contains("not reproduced"), "{notes:?}");
+        // A childless crop is its rendered PNG: no note needed, no transform lost.
+        let lone = json!({"type":"FRAME","id":"0:1","name":"P","children":[{"type":"RECTANGLE","id":"2:1","name":"R","paintData":[{"type":"IMAGE","imageHash":"h","scaleMode":"CROP"}]}]});
+        assert_eq!(asset_targets(&lone), vec![("2:1".to_string(), AssetKind::Image)]);
+        assert!(fill_fidelity_notes(&lone).is_empty());
     }
 
     #[test]
@@ -965,7 +1088,7 @@ mod tests {
         assets.insert("icon".into(), Asset::Svg("<svg id=\"s\"></svg>".into()));
         assets.insert("qr".into(), Asset::Image("data:image/png;base64,AAAA".into()));
         let html = generate_html_document(&ctx, &assets).unwrap();
-        assert!(html.contains("<svg id=\"s\"></svg></div>") && html.contains("background-image:url('data:image/png;base64,AAAA')"), "{html}");
+        assert!(html.contains("<svg id=\"s\"></svg></div>") && html.contains("background:url('data:image/png;base64,AAAA') center/cover no-repeat"), "{html}");
     }
 
     /// Real `get_design_context` output captured from the plugin.

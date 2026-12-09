@@ -140,9 +140,27 @@ static SHARED_FILES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Write `bytes` to `path` through a temp file, so a reader never sees half a file.
 async fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    tokio::fs::write(&tmp, bytes).await.map_err(|e| format!("{}: {e}", tmp.display()))?;
-    tokio::fs::rename(&tmp, path).await.map_err(|e| format!("{}: {e}", path.display()))
+    // Unique per call: two writers of the same file (even the same bytes) never share a temp file.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let tmp = path.with_file_name(name);
+    let result = async {
+        tokio::fs::write(&tmp, bytes).await.map_err(|e| format!("{}: {e}", tmp.display()))?;
+        tokio::fs::rename(&tmp, path).await.map_err(|e| format!("{}: {e}", path.display()))
+    }.await;
+    if result.is_err() { let _ = tokio::fs::remove_file(&tmp).await; }
+    result
+}
+
+/// Beyond this decoded size an exported image is left out (reported), not stored.
+const MAX_ASSET_BYTES: usize = 25 * 1024 * 1024;
+
+/// Decode an exported image, refusing one over `MAX_ASSET_BYTES` before it is allocated.
+fn decode_image(b64: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    if b64.len() / 4 * 3 > MAX_ASSET_BYTES { return Err(format!("image over {} MB, left out", MAX_ASSET_BYTES >> 20)); }
+    base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| format!("image is not valid base64: {e}"))
 }
 
 /// Existing text file, or empty when it does not exist yet; any other read error is an error
@@ -183,7 +201,6 @@ fn comment_safe(s: &str) -> String {
 async fn html_with_assets(bridge: &BridgeHandle, context: &Value, session_id: Option<&str>, shared: Option<&Shared>) -> Result<String, String> {
     use crate::mcp::codegen::{asset_targets, generate_html_page, Asset, AssetKind, Assets};
     use crate::mcp::shared_css::{merge_fonts, merge_tokens, relative, url_encode, TokenTable};
-    use base64::Engine;
     let mut assets = Assets::new();
     let mut notes = Vec::new();
     let assets_dir = shared.map(|s| s.dir.join("assets"));
@@ -217,9 +234,9 @@ async fn html_with_assets(bridge: &BridgeHandle, context: &Value, session_id: Op
                     let ext = d["format"].as_str().unwrap_or("png");
                     let mime = match ext { "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif", "webp" => "image/webp", _ => "image/png" };
                     match (d["base64"].as_str(), &assets_dir) {
-                        (Some(b64), Some(dir)) => match base64::engine::general_purpose::STANDARD.decode(b64) {
+                        (Some(b64), Some(dir)) => match decode_image(b64) {
                             Ok(bytes) => { assets.insert(id, Asset::Image(href(&format!("assets/{}", store_asset(dir, &bytes, if ext == "jpeg" { "jpg" } else { ext }).await?))?)); }
-                            Err(e) => notes.push(format!("{id}: image is not valid base64: {e}")),
+                            Err(e) => notes.push(format!("{id}: {e}")),
                         },
                         (Some(b64), None) if b64.len() <= MAX_IMAGE_BASE64 => { assets.insert(id, Asset::Image(format!("data:{mime};base64,{b64}"))); }
                         (Some(_), None) => notes.push(format!("{id}: image over {MAX_IMAGE_BASE64} base64 bytes, left out (pass sharedDir to store it as a file)")),
@@ -235,6 +252,7 @@ async fn html_with_assets(bridge: &BridgeHandle, context: &Value, session_id: Op
         Ok(v) => Some(TokenTable::from_variables(&v)),
         Err(e) => { notes.push(format!("variables unavailable, colours and sizes are literals: {e}")); None }
     };
+    notes.extend(crate::mcp::codegen::fill_fidelity_notes(context));
     let links = if shared.is_some() { Some((href("tokens.css")?, href("fonts.css")?)) } else { None };
     let page = generate_html_page(context, &assets, table, links.as_ref().map(|(t, f)| (t.as_str(), f.as_str())))?;
     if let Some(shared) = shared {
@@ -908,7 +926,7 @@ async fn handle_tool_call_inner(bridge: BridgeHandle, params: Option<Value>) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{is_supported_read_operation, shares_tab};
+    use super::{decode_image, is_supported_read_operation, shares_tab, store_asset, write_atomic};
 
     #[test]
     fn exports_and_zoom_icons_take_the_tab_exclusively_reads_share_it() {
@@ -960,5 +978,30 @@ mod tests {
         assert!(is_supported_read_operation("export_node"));
         assert!(!is_supported_read_operation("figma_prepare_design"));
         assert!(!is_supported_read_operation("does_not_exist"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_writers_of_the_same_content_all_succeed() {
+        let dir = std::env::temp_dir().join(format!("figma-mcp-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bytes = vec![7u8; 200_000];
+        let tasks: Vec<_> = (0..24).map(|_| { let (d, b) = (dir.clone(), bytes.clone()); tokio::spawn(async move { store_asset(&d, &b, "png").await }) }).collect();
+        let mut names = std::collections::HashSet::new();
+        for t in tasks { names.insert(t.await.unwrap().expect("every concurrent write succeeds")); }
+        assert_eq!(names.len(), 1);
+        let file = dir.join(names.into_iter().next().unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        let leftovers = std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp")).count();
+        assert_eq!(leftovers, 0);
+        // A failed write leaves no temp file behind.
+        assert!(write_atomic(&dir.join("missing").join("x.css"), b"a").await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_exports_are_refused_not_decoded() {
+        assert_eq!(decode_image("AAAA").unwrap(), vec![0, 0, 0]);
+        let huge = "A".repeat(26 * 1024 * 1024 * 4 / 3);
+        assert!(decode_image(&huge).unwrap_err().contains("left out"));
     }
 }
