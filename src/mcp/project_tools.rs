@@ -412,6 +412,15 @@ pub(super) async fn figma_prepare_design(bridge: BridgeHandle, args: Value) -> T
     let mut resolved_color_tokens = std::collections::HashMap::new();
     let mut color_palette = Vec::new();
     if let Ok(token_data) = bridge.send_operation("get_variable_tokens", json!({}), session_id).await {
+        // Names two collections define differently have no bare entry; keep each by "Collection/name".
+        for (k, v) in token_data.get("qualifiedTokens").and_then(|v| v.as_object()).into_iter().flatten() {
+            if let Some(val_str) = v["value"].as_str() {
+                resolved_color_tokens.insert(k.clone(), val_str.to_string());
+                if val_str.starts_with('#') {
+                    color_palette.push(json!({"token": k, "hex": val_str, "cssName": v["cssName"]}));
+                }
+            }
+        }
         if let Some(res_map) = token_data.get("resolvedTokens").and_then(|v| v.as_object()) {
             for (k, v) in res_map {
                 if let Some(val_str) = v.as_str() {

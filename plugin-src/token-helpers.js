@@ -111,3 +111,41 @@ function effectsToCss(effects) {
   });
   return { boxShadow: shadows.join(", "), filter: filters.join(" "), backdropFilter: backdrops.join(" ") };
 }
+
+// ─── Token CSS names ─────────────────────────────────────────────────────────
+// ONE naming rule for tokens, mirrored by sanitize_token_name / css_token_name in
+// src/mcp/tokens.rs; tests/fixtures/token-names.json is run through both sides.
+// A name is lower-cased, "/", " ", "_" and "." become "-", and only letters, digits and
+// marks (\p{L}\p{N}\p{M}) and "-" survive. A sanitized name defined by more than one
+// collection is prefixed with its collection name.
+var tokenKeepRe = null;
+try { tokenKeepRe = new RegExp("[\\p{L}\\p{N}\\p{M}]", "u"); } catch (e) {}
+function tokenKeepChar(ch) {
+  if (tokenKeepRe) return tokenKeepRe.test(ch);
+  var c = ch.codePointAt(0);
+  if (c < 128) return /[0-9A-Za-z]/.test(ch);
+  // No Unicode property escapes in this engine: keep every non-ASCII character that is not
+  // a space, punctuation or symbol block, so no letter of an uncased script is dropped.
+  return !((c >= 0xA0 && c <= 0xA9) || (c >= 0xAB && c <= 0xB4) || (c >= 0xB6 && c <= 0xB9) || (c >= 0xBB && c <= 0xBF) ||
+    c === 0xD7 || c === 0xF7 || (c >= 0x2000 && c <= 0x2BFF) || (c >= 0x3000 && c <= 0x303F) ||
+    (c >= 0xFE00 && c <= 0xFE0F) || (c >= 0x1F000 && c <= 0x1FAFF));
+}
+function sanitizeTokenName(name) {
+  var s = String(name).trim().replace(/[\/ _.]/g, "-"), out = "";
+  // for..of walks code points so astral letters are not split into surrogates.
+  for (var ch of s) { if (ch === "-" || tokenKeepChar(ch)) out += ch; }
+  return out.replace(/^-+|-+$/g, "").toLowerCase();
+}
+// variables: [{ id, name, collectionName }]; returns { variableId: cssName }.
+function tokenCssNames(variables) {
+  var seen = {}, names = {};
+  variables.forEach(function(v) {
+    var plain = sanitizeTokenName(v.name);
+    seen[plain] = (seen[plain] || 0) + 1;
+  });
+  variables.forEach(function(v) {
+    var plain = sanitizeTokenName(v.name);
+    names[v.id] = seen[plain] > 1 ? sanitizeTokenName(sanitizeTokenName(v.collectionName) + "-" + plain) : plain;
+  });
+  return names;
+}

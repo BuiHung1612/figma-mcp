@@ -1002,3 +1002,44 @@ test('a re-sent op is dropped while it runs and replayed by the runtime once ans
   ui.dispatchToMain({ id: 'a', operation: 'modify' });
   assert.deepEqual(posted.at(-1), 'a', 'after the reply, a re-send reaches the runtime reply cache');
 });
+
+test('token names match the fixture shared with the Rust exporter, including marks and uncased scripts', () => {
+  const r = runtime();
+  const fixture = JSON.parse(readFileSync('tests/fixtures/token-names.json', 'utf8'));
+  for (const [input, expected] of fixture.sanitize) assert.equal(r.sanitizeTokenName(input), expected, JSON.stringify(input));
+  for (const c of fixture.cssNames) {
+    const vars = c.collections.flatMap((col, ci) => col.variables.map((name, vi) => ({ id: `${ci}:${vi}`, name, collectionName: col.name, key: `${col.name}/${name}` })));
+    const names = r.tokenCssNames(vars);
+    for (const v of vars) assert.equal(names[v.id], c.expect[v.key], v.key);
+  }
+});
+
+test('the fallback used when \\p{} is unsupported still keeps non-ASCII letters', () => {
+  const r = runtime();
+  vm.runInContext('tokenKeepRe = null', r);
+  for (const [input, expected] of JSON.parse(readFileSync('tests/fixtures/token-names.json', 'utf8')).sanitize) {
+    // Approximate by design: symbols such as circled letters and emoji may differ, letters must not.
+    if (/[\p{L}\p{N}\p{M}]/u.test(input) && !/[\p{S}]/u.test(input)) assert.equal(r.sanitizeTokenName(input), expected, input);
+  }
+});
+
+test('get_variables gives every variable the CSS name the export uses and keeps ambiguous colours by qualified name', async () => {
+  const cols = [
+    { id: 'c1', name: 'Brand', defaultModeId: 'm', modes: [{ modeId: 'm', name: 'Light' }], variableIds: ['v1', 'v3'] },
+    { id: 'c2', name: 'Theme', defaultModeId: 'n', modes: [{ modeId: 'n', name: 'Light' }], variableIds: ['v2'] },
+  ];
+  const red = { r: 1, g: 0, b: 0 }, blue = { r: 0, g: 0, b: 1 };
+  const variables = [
+    { id: 'v1', name: 'Primary', variableCollectionId: 'c1', resolvedType: 'COLOR', valuesByMode: { m: red } },
+    { id: 'v2', name: 'primary', variableCollectionId: 'c2', resolvedType: 'COLOR', valuesByMode: { n: blue } },
+    { id: 'v3', name: 'Accent/Main', variableCollectionId: 'c1', resolvedType: 'COLOR', valuesByMode: { m: red } },
+  ];
+  const r = runtime({ variables: { getLocalVariableCollectionsAsync: async () => cols, getLocalVariablesAsync: async () => variables,
+    getVariableByIdAsync: async id => variables.find(v => v.id === id), getVariableCollectionByIdAsync: async id => cols.find(c => c.id === id) } });
+  const out = plain(await r.handlers.get_variables());
+  assert.deepEqual(out.collections.flatMap(c => c.variables.map(v => v.cssName)), ['brand-primary', 'accent-main', 'theme-primary']);
+  assert.deepEqual(out.ambiguousTokens, ['Primary', 'primary']);
+  assert.equal(out.resolvedTokens.Primary, undefined);
+  assert.equal(out.resolvedTokens['Accent/Main'], '#ff0000');
+  assert.deepEqual(out.qualifiedTokens, { 'Brand/Primary': { value: '#ff0000', cssName: 'brand-primary' }, 'Theme/primary': { value: '#0000ff', cssName: 'theme-primary' } });
+});

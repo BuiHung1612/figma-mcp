@@ -29,6 +29,8 @@
 - `figma_verify_ui` counts text with `<br>`/inline children and knows Demi/Demi Bold/Book weights.
 - A request that waited in the plugin queue past the bridge timeout (behind a stuck handler's grace period) is answered with an error instead of run; the bridge stamps each request with a `deadline`, so a retried write is no longer duplicated.
 - A `get_local_components` scan cut at its 40s budget (`partial: true`) is no longer cached as the whole catalogue. It reports `nextPage` (continue with `fromPage`); `search_components`, `figma_read rules` and `scaffold` continue it and say `complete:false`/INCOMPLETE/`componentsPartial` when pages are still missing, and `get_unmapped_components` reports `partialComponents`.
+- Token CSS names are one rule on both sides: `get_design_context` emits the collection-prefixed `var(--brand-primary)` the token export declares when two collections define a name, a `collection` filter no longer changes the exported names, and `get_variables` returns each variable's `cssName`. `figma_prepare_design` keeps names two collections define differently by `Collection/name` (`qualifiedTokens`) instead of dropping them.
+- Token names with non-ASCII letters match between the plugin and the exporter: both keep letters, digits and combining marks (Devanagari viramas, Thai vowels) and drop symbols; before, the exporter dropped marks and the plugin's fallback dropped uncased scripts. A shared fixture (`tests/fixtures/token-names.json`) runs through both.
 
 ## [10.2.0] — 2026-12-09
 

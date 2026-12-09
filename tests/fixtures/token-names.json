@@ -1,0 +1,35 @@
+{
+  "_comment": "Run through sanitize_token_name / css_token_name (src/mcp/tokens.rs) and sanitizeTokenName / tokenCssNames (plugin-src/token-helpers.js). Both sides must give these outputs.",
+  "sanitize": [
+    ["Primary/Brand", "primary-brand"],
+    ["  Spacing 4 ", "spacing-4"],
+    ["color_bg.main", "color-bg-main"],
+    ["--x--", "x"],
+    ["a!b@c#d", "abcd"],
+    ["Größe/ÄÖ", "größe-äö"],
+    ["色/主要", "色-主要"],
+    ["रंग/प्राथमिक", "रंग-प्राथमिक"],
+    ["สี/หลัก", "สี-หลัก"],
+    ["لون/أساسي", "لون-أساسي"],
+    ["٣x", "٣x"],
+    ["emoji😀name", "emojiname"],
+    ["Ⓐ-circle", "circle"],
+    ["ａｂｃ", "ａｂｃ"],
+    ["𝒜lpha", "𝒜lpha"],
+    ["", ""]
+  ],
+  "cssNames": [
+    {
+      "collections": [
+        { "name": "Brand", "variables": ["Primary", "Only Brand"] },
+        { "name": "Theme Colors", "variables": ["primary", "Gap/4"] }
+      ],
+      "expect": {
+        "Brand/Primary": "brand-primary",
+        "Brand/Only Brand": "only-brand",
+        "Theme Colors/primary": "theme-colors-primary",
+        "Theme Colors/Gap/4": "gap-4"
+      }
+    }
+  ]
+}
