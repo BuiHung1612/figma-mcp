@@ -2,14 +2,15 @@
 
 ## [Unreleased]
 
-### Changed
-- **`figma_to_code` is HTML-only** and now writes a complete page: real exported SVG/PNG assets, literal font fallbacks, `<br>` for Figma line breaks, centred max-width layers, 1px outlines, no `absolute`/`relative` clash.
-- **Tokens become CSS variables.** Colours, uniform radii, gaps and uniform padding bound to a token are `var(--token)`; a value that differs in the node's own variable mode points at a mode variable (`--radius-8--mobile`). Without a token table or a matching mode the literal stays.
-
 ### Added
 - **`sharedDir`** (with an absolute `outputPath`): `tokens.css`, `fonts.css` and `assets/` (SVG/PNG, deduplicated by content) are written once and merged across calls; pages only link them, so a font or token is changed in one file. A frame page drops from ~370 KB to ~26 KB.
 
-### Fixed (figma_to_code)
+### Changed
+- **`figma_to_code` is HTML-only** and now writes a complete page: real exported SVG/PNG assets, literal font fallbacks, `<br>` for Figma line breaks, centred max-width layers, 1px outlines, no `absolute`/`relative` clash.
+- **Tokens become CSS variables.** Colours, uniform radii, gaps and uniform padding bound to a token are `var(--token)`; a value that differs in the node's own variable mode points at a mode variable (`--radius-8--mobile`). Without a token table or a matching mode the literal stays.
+- **Breaking:** `figma_to_code` no longer emits `react-shadcn`, `vue-tailwind`, `react-native`, `swiftui` or `clean-spec`; use `react-tailwind` or `html`. `target: "project"` supports those two as well.
+
+### Fixed
 - An image fill under other layers (a hero photo with text on it) was dropped; it is now exported as the original image and becomes that layer's background with its children kept.
 - A padding or radius token was applied to the whole box when only one side/corner was bound to it; the plugin now reports a padding/radius token only when every side/corner is bound to the same variable. The wrap row gap no longer takes the item-gap token.
 - Exported icons, logos and image tiles now carry `data-node-id` like every other layer.
@@ -19,12 +20,6 @@
 - Notes in the head comment cannot close it early; the tool description now matches behaviour (sharedDir, opacity/gradients/effects stay literal, masks only clip to the parent box).
 - A segment colour that is still a `var()` in multi-style text is dropped instead of emitting an undefined variable.
 - `framework: react-tailwind` is rejected for components (it is for target=project); `sharedDir` needs html.
-
-
-### Changed / Removed (breaking)
-- `figma_to_code` no longer emits `react-shadcn`, `vue-tailwind`, `react-native`, `swiftui` or `clean-spec`; use `react-tailwind` or `html`. `target: "project"` supports those two as well.
-
-### Fixed
 - One component set with duplicate variants ("Component set for node has existing errors") no longer fails reading every frame that uses it.
 - Batch and `nodeIds` fan-out route every item like a standalone call (subtree, typography, search_*, rules, index_status, inspect_node with `nodeIds`), run at most 6 at a time, ignore item-level `sessionId`/`taskId`, and write one file per node with `outputPath`. Exports and refresh cannot be batched.
 - Tab locks are per Figma document, so two tabs of one file no longer run together; `op`/`action`/`command` aliases and every exporting operation take the tab exclusively.
@@ -32,6 +27,8 @@
 - Token export: colliding names across collections are prefixed with the collection name, a collection without the requested mode falls back to its defaults (noted in diagnostics), and `get_variables` reports `ambiguousTokens` instead of keeping the last collection's value.
 - `export_assets` requires a `nodeId` or selection and caps traversal; `get_local_components` returns `partial: true` at a 40s budget; the plugin queue waits for a running handler.
 - `figma_verify_ui` counts text with `<br>`/inline children and knows Demi/Demi Bold/Book weights.
+- A request that waited in the plugin queue past the bridge timeout (behind a stuck handler's grace period) is answered with an error instead of run; the bridge stamps each request with a `deadline`, so a retried write is no longer duplicated.
+- A `get_local_components` scan cut at its 40s budget (`partial: true`) is no longer cached as the whole catalogue. It reports `nextPage` (continue with `fromPage`); `search_components`, `figma_read rules` and `scaffold` continue it and say `complete:false`/INCOMPLETE/`componentsPartial` when pages are still missing, and `get_unmapped_components` reports `partialComponents`.
 
 ## [10.2.0] — 2026-12-09
 

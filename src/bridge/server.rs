@@ -165,6 +165,50 @@ mod read_cache_tests {
         assert!(!inner.sessions["s"].resync_requested);
     }
 
+    #[tokio::test]
+    async fn dispatched_requests_carry_the_bridge_deadline() {
+        let state = BridgeState::new(0);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut session = Session::new("s".into(), None);
+        session.ws_tx = Some(tx);
+        state.inner.lock().await.sessions.insert("s".into(), session);
+        let before = now_ms();
+        let dispatch = state.clone();
+        let call = tokio::spawn(async move { dispatch.send_operation("create", json!({}), Some("s")).await });
+        let Message::Text(request) = rx.recv().await.unwrap() else { panic!("expected request") };
+        let request: Value = serde_json::from_str(&request).unwrap();
+        let deadline = request["deadline"].as_u64().expect("deadline");
+        assert!(deadline >= before + DEFAULT_OP_TIMEOUT_MS && deadline <= now_ms() + DEFAULT_OP_TIMEOUT_MS);
+        state.inner.lock().await.sessions.get_mut("s").unwrap().pending
+            .remove(request["id"].as_str().unwrap()).unwrap().sender.send(Ok(json!({}))).unwrap();
+        call.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_or_continuation_component_scans_are_never_cached_as_complete() {
+        let state = BridgeState::new(0);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut session = Session::new("s".into(), None);
+        session.ws_tx = Some(tx);
+        let mut idx = crate::bridge::index::FigmaIndex::from_raw("s", "f", &json!([{"id":"a","type":"FRAME"}]), None, None, None, 0);
+        idx.page_id = Some("page".into());
+        session.index = Some(idx);
+        state.inner.lock().await.sessions.insert("s".into(), session);
+        for (params, reply, indexed) in [
+            (json!({}), json!({"components": [], "componentSets": [], "partial": true, "nextPage": 1}), false),
+            (json!({"fromPage": 1}), json!({"components": [], "componentSets": []}), false),
+            (json!({}), json!({"components": [], "componentSets": []}), true),
+        ] {
+            let dispatch = state.clone();
+            let call = tokio::spawn(async move { dispatch.send_operation("get_local_components", params, Some("s")).await });
+            let Message::Text(request) = rx.recv().await.unwrap() else { panic!("expected request") };
+            let id = serde_json::from_str::<Value>(&request).unwrap()["id"].as_str().unwrap().to_string();
+            state.inner.lock().await.sessions.get_mut("s").unwrap().pending.remove(&id).unwrap().sender.send(Ok(reply)).unwrap();
+            call.await.unwrap().unwrap();
+            assert_eq!(state.inner.lock().await.sessions["s"].index.as_ref().unwrap().stats.components_indexed, indexed);
+        }
+    }
+
     #[test]
     fn cache_keys_preserve_detail_contract_and_exclude_selection_and_exports() {
         assert_ne!(read_cache_key("get_design", &json!({"id":"1:1", "detail":"full"})),
@@ -462,6 +506,8 @@ impl BridgeState {
                 _ => return Err("export_node supports PNG, JPG/JPEG or SVG".into()),
             }
         } else { operation };
+        // A continuation page of get_local_components is a tail, never the whole catalogue.
+        let component_tail = params.get("fromPage").and_then(Value::as_u64).unwrap_or(0) > 0;
         let (rx, op_id, timeout_ms, target_sid, cache_key, cache_revision) = {
             let mut inner = self.inner.lock().await;
 
@@ -564,6 +610,7 @@ impl BridgeState {
                 id: op_id.clone(),
                 operation: operation.to_string(),
                 params,
+                deadline: Some(now_ms() + timeout_ms),
             };
 
             let (tx, rx) = oneshot::channel();
@@ -585,6 +632,7 @@ impl BridgeState {
                     "id": queued_op.id,
                     "operation": queued_op.operation,
                     "params": queued_op.params,
+                    "deadline": queued_op.deadline,
                 });
                 ws_tx.send(Message::Text(payload.to_string())).is_ok()
             } else {
@@ -659,7 +707,7 @@ impl BridgeState {
                         }
                     }
                 }
-                if operation == "get_local_components" {
+                if operation == "get_local_components" && !component_tail {
                     if let Ok(data) = &val {
                         let mut inner = self.inner.lock().await;
                         if let Some(idx) = inner.sessions.get_mut(&target_sid).and_then(|s| s.index.as_mut()) {

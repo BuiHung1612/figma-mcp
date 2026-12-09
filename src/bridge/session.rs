@@ -20,6 +20,10 @@ pub struct QueuedOp {
     pub id: String,
     pub operation: String,
     pub params: Value,
+    /// Epoch ms after which the bridge has already told the caller the op failed;
+    /// the plugin must not run it (a retry would duplicate a write).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

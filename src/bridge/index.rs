@@ -109,6 +109,9 @@ pub struct IndexStats {
     pub total_components: usize,
     #[serde(default)]
     pub components_indexed: bool,
+    /// The last component scan hit its time budget; `components_indexed` stays false.
+    #[serde(default)]
+    pub components_partial: bool,
     pub total_styles: usize,
     pub total_variables: usize,
     pub indexed_at_ms: u64,
@@ -184,7 +187,9 @@ impl FigmaIndex {
         self.components.clear();
         self.ingest_components(data);
         self.raw_components = Some(data.clone());
-        self.stats.components_indexed = true;
+        // A budget-limited scan is kept for display but never served as the whole catalogue.
+        self.stats.components_partial = data["partial"] == true;
+        self.stats.components_indexed = !self.stats.components_partial;
         self.stats.total_components = self.components.len();
     }
 
@@ -894,6 +899,17 @@ mod tests {
         assert_eq!(cached.raw_components, Some(catalogue));
         assert_eq!(cached.stats.total_components, 1);
 
+    }
+
+    #[test]
+    fn partial_component_scan_is_not_served_as_complete() {
+        let mut idx = FigmaIndex::from_raw("s", "f", &json!([]), None, None, None, 0);
+        idx.cache_components(&json!({"components": [{"id": "1:1", "name": "Button"}], "componentSets": [], "partial": true, "nextPage": 2}));
+        assert!(!idx.stats.components_indexed);
+        assert!(idx.stats.components_partial);
+        idx.cache_components(&json!({"components": [{"id": "1:1", "name": "Button"}, {"id": "9:1", "name": "Card"}], "componentSets": []}));
+        assert!(idx.stats.components_indexed);
+        assert!(!idx.stats.components_partial);
     }
 
     #[test]

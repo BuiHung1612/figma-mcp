@@ -620,7 +620,7 @@ pub(super) async fn figma_scaffold_project(bridge: BridgeHandle, args: Value) ->
     }
 
     // Components: one file per local component / component set.
-    let local = match bridge.send_operation("get_local_components", json!({}), session_id).await {
+    let local = match super::read_tools::fetch_components(&bridge, session_id).await {
         Ok(v) => v,
         Err(e) => return ToolResult::error(format!("Listing local components failed: {e}")),
     };
@@ -660,6 +660,8 @@ pub(super) async fn figma_scaffold_project(bridge: BridgeHandle, args: Value) ->
         "success": errors.is_empty(),
         "framework": framework,
         "localComponents": local["components"].as_array().map_or(0, Vec::len),
+        "componentsPartial": local["partial"] == true,
+        "note": if local["partial"] == true { json!("Component catalogue is incomplete (plugin scan budget): components on unscanned pages were not generated.") } else { Value::Null },
         "written": written,
         "skipped": skipped,
         "errors": errors,

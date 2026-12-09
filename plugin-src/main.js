@@ -485,11 +485,25 @@ function requestWatchdogMs(request) {
 }
 
 var HUNG_GRACE_MS = 60000;
+
+// The bridge stamps each request with the epoch ms at which it gives up on it. A
+// request that waited in this queue (behind a stuck handler's grace period) past
+// that moment was already reported as failed to its caller, who may retry, so
+// running it now would duplicate it.
+function isExpiredRequest(request, now) {
+  return !!(request && request.operation && typeof request.deadline === "number" && (now || Date.now()) > request.deadline);
+}
+
 var pluginRequestTail = Promise.resolve();
 figma.ui.onmessage = function(request) {
   // A hot reload must not wait behind a stuck request: it is the way out of one.
   if (request && request.type === "EVAL_MAIN_CODE") return handlePluginRequest(request);
   var result = pluginRequestTail.then(function() {
+    if (isExpiredRequest(request)) {
+      sendBridgeReply({ id: request.id, operation: request.operation, success: false,
+        error: "Request expired in the plugin queue after the bridge timed out; it was not run" });
+      return;
+    }
     return new Promise(function(resolve, reject) {
       var grace;
       // Past the bridge timeout the handler may still be mid-way through Figma API calls, so the

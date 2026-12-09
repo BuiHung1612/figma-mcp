@@ -5144,6 +5144,7 @@ handlers.get_component_map = async function(params) {
 handlers.get_unmapped_components = async function(params) {
   var mapResult = await handlers.get_component_map(params);
   var allLocalComps = await handlers.get_local_components();
+  // A partial catalogue misses descriptions: report it instead of guessing "unmapped".
 
   // Build set of components that have descriptions (likely mapped)
   var described = new Set();
@@ -5165,7 +5166,10 @@ handlers.get_unmapped_components = async function(params) {
     totalUsed: mapResult.uniqueComponents.length,
     unmapped: unmapped.map(function(u) { return { name: u.name, count: u.count, suggestedImport: u.suggestedImport }; }),
     mapped: mapped.map(function(u) { return { name: u.name, count: u.count }; }),
-    hint: unmapped.length > 0
+    partialComponents: allLocalComps.partial || undefined,
+    hint: allLocalComps.partial
+      ? "The component catalogue was only partly scanned (" + allLocalComps.pagesScanned + " of " + allLocalComps.pagesTotal + " pages), so some listed components may have descriptions; use get_local_components fromPage:" + allLocalComps.nextPage + " to check."
+      : unmapped.length > 0
       ? "These " + unmapped.length + " components have no description. Add a code import path to each component's description in Figma (e.g. '@/components/Button') so get_component_map can suggest accurate imports."
       : "All components in this frame have descriptions — fully mapped.",
   };
@@ -5210,14 +5214,16 @@ handlers.get_styles = async function() {
 };
 
 // get_local_components — enhanced component listing with descriptions and properties
-handlers.get_local_components = async function() {
+handlers.get_local_components = async function(params) {
   var comps = [], sets = [];
+  // A partial answer names the page to continue from; pass it back as fromPage.
+  var firstPage = Math.max(0, (params && params.fromPage) | 0), resumePage = null;
   var pages = figma.root.children || [];
   // loadAsync on every page can outlast the 60s operation timeout on a big file; stop at a
   // budget and return what was found, flagged partial, instead of timing out with nothing.
   var deadline = Date.now() + 40000, partial = false, pagesScanned = 0;
-  for (var pi = 0; pi < pages.length; pi++) {
-    if (Date.now() > deadline) { partial = true; break; }
+  for (var pi = firstPage; pi < pages.length; pi++) {
+    if (Date.now() > deadline) { partial = true; resumePage = pi; break; }
     var page = pages[pi];
     if (typeof page.loadAsync === "function") await page.loadAsync();
     pagesScanned++;
@@ -5239,7 +5245,7 @@ handlers.get_local_components = async function() {
       if (++visited % 100 === 0 || Date.now() - sliceStart >= 8) {
         await yieldToUI(0);
         sliceStart = Date.now();
-        if (Date.now() > deadline) { partial = true; break; }
+        if (Date.now() > deadline) { partial = true; resumePage = pi; break; }
       }
     }
     await yieldToUI(0);
@@ -5308,6 +5314,8 @@ handlers.get_local_components = async function() {
     partial: partial || undefined,
     pagesScanned: partial ? pagesScanned : undefined,
     pagesTotal: partial ? pages.length : undefined,
+    nextPage: partial ? resumePage : undefined,
+    fromPage: firstPage || undefined,
   };
 };
 
@@ -7864,11 +7872,25 @@ function requestWatchdogMs(request) {
 }
 
 var HUNG_GRACE_MS = 60000;
+
+// The bridge stamps each request with the epoch ms at which it gives up on it. A
+// request that waited in this queue (behind a stuck handler's grace period) past
+// that moment was already reported as failed to its caller, who may retry, so
+// running it now would duplicate it.
+function isExpiredRequest(request, now) {
+  return !!(request && request.operation && typeof request.deadline === "number" && (now || Date.now()) > request.deadline);
+}
+
 var pluginRequestTail = Promise.resolve();
 figma.ui.onmessage = function(request) {
   // A hot reload must not wait behind a stuck request: it is the way out of one.
   if (request && request.type === "EVAL_MAIN_CODE") return handlePluginRequest(request);
   var result = pluginRequestTail.then(function() {
+    if (isExpiredRequest(request)) {
+      sendBridgeReply({ id: request.id, operation: request.operation, success: false,
+        error: "Request expired in the plugin queue after the bridge timed out; it was not run" });
+      return;
+    }
     return new Promise(function(resolve, reject) {
       var grace;
       // Past the bridge timeout the handler may still be mid-way through Figma API calls, so the

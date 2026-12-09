@@ -1178,7 +1178,7 @@ mod contract_tests {
         let (tx, rx) = oneshot::channel();
         session.long_poll = Some(tx);
         drop(rx); // poll timed out or the plugin aborted it
-        session.queue.push(QueuedOp { id: "op".into(), operation: "modify".into(), params: json!({}) });
+        session.queue.push(QueuedOp { id: "op".into(), operation: "modify".into(), params: json!({}), deadline: None });
         session.flush_to_long_poll();
         assert_eq!(session.queue.len(), 1);
         assert!(session.long_poll.is_none());
