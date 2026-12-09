@@ -128,6 +128,85 @@ pub(super) async fn token_sources(bridge: &BridgeHandle, session_id: Option<&str
     }
 }
 
+/// Beyond this a PNG is left out (reported) rather than bloating the page.
+const MAX_IMAGE_BASE64: usize = 400_000;
+
+/// Where a page's shared CSS and artwork live: `dir` holds tokens.css, fonts.css and assets/.
+struct Shared { dir: std::path::PathBuf, page_dir: std::path::PathBuf }
+
+/// One HTML page for the node, with every icon/logo as its real SVG and every image fill as PNG.
+/// Without `shared` the page is self-contained (assets inline); with it, tokens, fonts and assets
+/// are files in `shared.dir` reused by every page, so a font or token is changed once. Assets that
+/// fail are listed in a comment, never faked.
+async fn html_with_assets(bridge: &BridgeHandle, context: &Value, session_id: Option<&str>, shared: Option<&Shared>) -> Result<String, String> {
+    use crate::mcp::codegen::{asset_targets, generate_html_page, Asset, Assets};
+    use crate::mcp::shared_css::{content_name, merge_fonts, merge_tokens, relative, TokenTable};
+    use base64::Engine;
+    let mut assets = Assets::new();
+    let mut notes = Vec::new();
+    let targets = asset_targets(context);
+    let assets_dir = shared.map(|s| s.dir.join("assets"));
+    let href = |name: &str| shared.map(|s| relative(&s.page_dir, &s.dir.join(name))).unwrap_or_default();
+    for (id, is_svg) in targets {
+        if is_svg {
+            match bridge.send_operation("export_svg", json!({"id": id}), session_id).await {
+                Ok(d) => match d["svg"].as_str().and_then(|s| s.find("<svg").map(|i| &s[i..])) {
+                    Some(svg) => {
+                        let asset = match &assets_dir {
+                            Some(dir) => {
+                                let file = format!("{}.svg", content_name(svg.as_bytes()));
+                                tokio::fs::create_dir_all(dir).await.map_err(|e| e.to_string())?;
+                                tokio::fs::write(dir.join(&file), svg).await.map_err(|e| e.to_string())?;
+                                Asset::SvgFile(href(&format!("assets/{file}")))
+                            }
+                            None => Asset::Svg(svg.to_string()),
+                        };
+                        assets.insert(id, asset);
+                    }
+                    None => { notes.push(format!("{id}: empty SVG")); assets.insert(id, Asset::Svg(String::new())); }
+                },
+                // Nothing exportable (no visible layers) stays an empty box of the right size, not a coloured stand-in.
+                Err(e) => { notes.push(format!("{id}: svg export failed: {e}")); assets.insert(id, Asset::Svg(String::new())); }
+            }
+        } else {
+            match bridge.send_operation("export_image", json!({"id": id, "scale": 2, "format": "png"}), session_id).await {
+                Ok(d) => match (d["base64"].as_str(), &assets_dir) {
+                    (Some(b64), Some(dir)) => match base64::engine::general_purpose::STANDARD.decode(b64) {
+                        Ok(bytes) => {
+                            let file = format!("{}.png", content_name(&bytes));
+                            tokio::fs::create_dir_all(dir).await.map_err(|e| e.to_string())?;
+                            tokio::fs::write(dir.join(&file), bytes).await.map_err(|e| e.to_string())?;
+                            assets.insert(id, Asset::Image(href(&format!("assets/{file}"))));
+                        }
+                        Err(e) => notes.push(format!("{id}: image is not valid base64: {e}")),
+                    },
+                    (Some(b64), None) if b64.len() <= MAX_IMAGE_BASE64 => { assets.insert(id, Asset::Image(format!("data:image/png;base64,{b64}"))); }
+                    (Some(_), None) => notes.push(format!("{id}: image over {MAX_IMAGE_BASE64} base64 bytes, left out (pass sharedDir to store it as a file)")),
+                    (None, _) => notes.push(format!("{id}: image export returned no data")),
+                },
+                Err(e) => notes.push(format!("{id}: image export failed: {e}")),
+            }
+        }
+    }
+    // The node's own variable mode decides each token's value, so the table needs every mode.
+    let table = match bridge.send_operation("get_variables", json!({}), session_id).await {
+        Ok(v) => Some(TokenTable::from_variables(&v)),
+        Err(e) => { notes.push(format!("variables unavailable, colours and sizes are literals: {e}")); None }
+    };
+    let links = shared.map(|_| (href("tokens.css"), href("fonts.css")));
+    let page = generate_html_page(context, &assets, table, links.as_ref().map(|(t, f)| (t.as_str(), f.as_str())))?;
+    if let Some(shared) = shared {
+        tokio::fs::create_dir_all(&shared.dir).await.map_err(|e| e.to_string())?;
+        let (tokens_path, fonts_path) = (shared.dir.join("tokens.css"), shared.dir.join("fonts.css"));
+        let old_tokens = tokio::fs::read_to_string(&tokens_path).await.unwrap_or_default();
+        let old_fonts = tokio::fs::read_to_string(&fonts_path).await.unwrap_or_default();
+        tokio::fs::write(&tokens_path, merge_tokens(&old_tokens, &page.vars)).await.map_err(|e| format!("{}: {e}", tokens_path.display()))?;
+        tokio::fs::write(&fonts_path, merge_fonts(&old_fonts, &page.fonts)).await.map_err(|e| format!("{}: {e}", fonts_path.display()))?;
+    }
+    let html = page.html;
+    Ok(if notes.is_empty() { html } else { html.replacen("</head>", &format!("<!-- figma_to_code: {} -->\n</head>", notes.join("; ").replace("--", "- -")), 1) })
+}
+
 /// Whether a tool call may run beside other reads. Names are the internal ones `route` produced.
 /// zoomIcons exports PNGs (moves the viewport), so it is exclusive even inside a batch.
 fn shares_tab(tool: &str, args: &Value) -> bool {
@@ -135,7 +214,8 @@ fn shares_tab(tool: &str, args: &Value) -> bool {
     match tool {
         "figma_read" => !moves_viewport(args) && !args["operations"].as_array().is_some_and(|ops| ops.iter().any(moves_viewport)),
         "figma_index" => args["operation"].as_str() != Some("refresh"),
-        "figma_inspect_node" | "figma_rules" | "figma_get_tokens" | "figma_verify_ui" | "figma_to_code" | "figma_match_components" => true,
+        // figma_to_code exports SVG/PNG assets, which touches the viewport: exclusive.
+        "figma_inspect_node" | "figma_rules" | "figma_get_tokens" | "figma_verify_ui" | "figma_match_components" => true,
         _ => false,
     }
 }
@@ -687,7 +767,7 @@ async fn handle_tool_call_inner(bridge: BridgeHandle, params: Option<Value>) -> 
                 return ToolResult::error("Figma plugin not connected. Run the 'Figma Rust MCP Bridge' plugin in Figma Desktop first.");
             }
 
-            let framework = args.get("framework").and_then(|v| v.as_str()).unwrap_or("react-tailwind");
+            let framework = args.get("framework").and_then(|v| v.as_str()).unwrap_or("html");
             let component_name = args.get("componentName").and_then(|v| v.as_str());
             let output_path = args.get("outputPath").and_then(|v| v.as_str());
 
@@ -706,7 +786,19 @@ async fn handle_tool_call_inner(bridge: BridgeHandle, params: Option<Value>) -> 
             op_params["expandInstances"] = json!(true);
             match bridge.send_operation("get_design_context", op_params, session_id).await {
                 Ok(context) => {
-                    match crate::mcp::codegen::generate_code_from_context(&context, framework, component_name) {
+                    // Links are relative to the page, so sharedDir needs an absolute outputPath beside it.
+                    let shared = match (args.get("sharedDir").and_then(|v| v.as_str()), output_path.map(std::path::Path::new)) {
+                        (None, _) => None,
+                        (Some(dir), Some(out)) if out.is_absolute() && std::path::Path::new(dir).is_absolute() =>
+                            Some(Shared { dir: dir.into(), page_dir: out.parent().map(std::path::Path::to_path_buf).unwrap_or_default() }),
+                        (Some(_), _) => return ToolResult::error("sharedDir needs an absolute sharedDir and an absolute outputPath"),
+                    };
+                    let result = if framework.eq_ignore_ascii_case("html") {
+                        html_with_assets(&bridge, &context, session_id, shared.as_ref()).await
+                    } else {
+                        crate::mcp::codegen::generate_code_from_context(&context, framework, component_name)
+                    };
+                    match result {
                         Ok(code) => {
                             if let Some(out_path) = output_path {
                                 let path = std::path::Path::new(out_path);
@@ -806,6 +898,7 @@ mod tests {
         assert!(!shares_tab("figma_read", &json!({"operation":"batch","operations":[{"operation":"get_spec","zoomIcons":true}]})));
         assert!(!shares_tab("figma_read", &json!({"operation":"screenshot"})));
         assert!(!shares_tab("figma_write", &json!({})));
+        assert!(!shares_tab("figma_to_code", &json!({})));
     }
 
     #[tokio::test]

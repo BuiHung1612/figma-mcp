@@ -21,7 +21,7 @@ struct TokenSet {
     names: HashSet<String>,
 }
 
-fn sanitize_token_name(name: &str) -> String {
+pub(crate) fn sanitize_token_name(name: &str) -> String {
     name.trim()
         .replace(['/', ' ', '_', '.'], "-")
         .chars()

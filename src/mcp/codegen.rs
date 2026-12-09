@@ -1,35 +1,23 @@
 use crate::mcp::color::{number, Rgba};
-use crate::mcp::verify::{box4, px, solid_fill};
+use crate::mcp::shared_css::{token_var, with_tokens, TokenTable};
+use crate::mcp::verify::{box4, px};
 use serde_json::{json, Value};
 
+/// figma_to_code produces HTML only. "react-tailwind" stays for target=project scaffolding.
 pub fn generate_code_from_context(
     context: &Value,
     framework: &str,
     component_name: Option<&str>,
 ) -> Result<String, String> {
     // get_design_context wraps the tree as {nodeId, name, context, summary}.
-    let context = &normalize(context.get("context").unwrap_or(context), None);
-    let name = component_name
-        .map(sanitize_component_name)
-        .unwrap_or_else(|| {
-            let n = context.get("name").and_then(|v| v.as_str()).unwrap_or("Component");
-            sanitize_component_name(n)
-        });
-
-    let fmt = framework.to_lowercase();
-    match fmt.as_str() {
-        "react-tailwind" | "react" | "next" | "tailwind" => Ok(generate_react_tailwind(context, &name)),
-        "react-shadcn" | "shadcn" | "shadcn-ui" => Ok(generate_shadcn_react(context, &name)),
-        "react-native" | "rn" => Ok(generate_react_native(context, &name)),
-        "vue" | "vue-tailwind" => Ok(generate_vue_tailwind(context, &name)),
-        "html" | "html-tailwind" => Ok(generate_html_tailwind(context, Dialect::Html)),
-        "html-annotated" => Ok(generate_html_tailwind(context, Dialect::Annotated)),
-        "swiftui" => Ok(generate_swiftui(context, &name)),
-        "clean-spec" | "clean" | "spec" | "yaml-spec" => Ok(generate_clean_spec(context)),
-        _ => Err(format!(
-            "Unsupported framework: '{}'. Available: 'react-tailwind', 'react-shadcn', 'react-native', 'vue-tailwind', 'html', 'swiftui', 'clean-spec'",
-            framework
-        )),
+    match framework.to_lowercase().as_str() {
+        "html" => generate_html_document(context, &Assets::new()),
+        "react-tailwind" | "react" => {
+            let context = &normalize(context.get("context").unwrap_or(context), None);
+            let name = component_name.map(sanitize_component_name).unwrap_or_else(|| sanitize_component_name(context.get("name").and_then(|v| v.as_str()).unwrap_or("Component")));
+            Ok(generate_react_tailwind(context, &name))
+        }
+        _ => Err(format!("Unsupported framework: '{framework}'. figma_to_code supports only 'html'")),
     }
 }
 
@@ -101,8 +89,8 @@ fn name_has(node: &Value, any: &[&str]) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-/// `Annotated` is HTML plus `data-node-id` on every layer, used to measure rendered output against the spec.
-enum Dialect { Jsx, Html, Vue, Annotated }
+/// `Html` carries `data-node-id` on every layer, so rendered output can be measured against the spec.
+enum Dialect { Jsx, Html }
 
 fn escape_text(s: &str, d: Dialect) -> String {
     match d {
@@ -110,7 +98,7 @@ fn escape_text(s: &str, d: Dialect) -> String {
         Dialect::Jsx if s.contains(['{', '}', '<', '>', '&', '\n', '"', '\'']) || s.starts_with(' ') || s.ends_with(' ') || s.contains("  ") =>
             format!("{{{}}}", serde_json::to_string(s).unwrap()),
         Dialect::Jsx => s.to_string(),
-        Dialect::Html | Dialect::Vue | Dialect::Annotated => s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('{', "&#123;"),
+        Dialect::Html => s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('{', "&#123;").replace(['\n', '\u{2028}', '\u{000b}'], "<br>"),
     }
 }
 
@@ -177,11 +165,14 @@ fn color_with_opacity(color: &str, prefix: &str, opacity: Option<f64>) -> String
     }
 }
 
-fn padding_classes(pad: [f64; 4], classes: &mut Vec<String>) {
+fn padding_classes(pad: [f64; 4], token: Option<&str>, classes: &mut Vec<String>) {
     let [top, right, bottom, left] = pad;
     if (top - bottom).abs() < 0.01 && (left - right).abs() < 0.01 {
         if (top - left).abs() < 0.01 {
-            if top > 0.0 { classes.push(format!("p-{}", px_to_tailwind_spacing(top))); }
+            // One token for the node is only trustworthy when all four sides share a value.
+            let var = token.filter(|_| top > 0.0).and_then(|t| token_var(t, &format!("{}px", number(top))));
+            if let Some(var) = var { classes.push(format!("p-[{var}]")); }
+            else if top > 0.0 { classes.push(format!("p-{}", px_to_tailwind_spacing(top))); }
         } else {
             if top > 0.0 { classes.push(format!("py-{}", px_to_tailwind_spacing(top))); }
             if left > 0.0 { classes.push(format!("px-{}", px_to_tailwind_spacing(left))); }
@@ -193,8 +184,12 @@ fn padding_classes(pad: [f64; 4], classes: &mut Vec<String>) {
     }
 }
 
-fn layout_classes(layout: &Value, classes: &mut Vec<String>) {
-    let gap_class = |prefix: &str, v: &Value| px(v).filter(|g| *g > 0.0).map(|g| format!("{prefix}-{}", px_to_tailwind_spacing(g)));
+fn layout_classes(layout: &Value, gap_token: Option<&str>, padding_token: Option<&str>, classes: &mut Vec<String>) {
+    let gap_class = |prefix: &str, v: &Value| px(v).filter(|g| *g > 0.0).map(|g| {
+        // The gap token binds itemSpacing only, never the wrap row gap.
+        let var = gap_token.filter(|_| v == &layout["gap"]).and_then(|t| token_var(t, &format!("{}px", number(g))));
+        match var { Some(var) => format!("{prefix}-[{var}]"), None => format!("{prefix}-{}", px_to_tailwind_spacing(g)) }
+    });
     if layout["display"] == "grid" {
         classes.push("grid".into());
         for (key, prefix) in [("columns", "grid-cols"), ("rows", "grid-rows")] {
@@ -235,7 +230,7 @@ fn layout_classes(layout: &Value, classes: &mut Vec<String>) {
             }
         }
     }
-    if let Some(pad) = layout.get("padding").and_then(box4) { padding_classes(pad, classes); }
+    if let Some(pad) = layout.get("padding").and_then(box4) { padding_classes(pad, padding_token, classes); }
 }
 
 const LEAF_SHAPES: [&str; 8] = ["VECTOR", "RECTANGLE", "ELLIPSE", "LINE", "STAR", "POLYGON", "BOOLEAN_OPERATION", "IMAGE"];
@@ -340,6 +335,13 @@ fn stroke_classes(node: &Value, classes: &mut Vec<String>) -> Option<String> {
     None
 }
 
+fn line_height_px(typo: &Value) -> Option<f64> {
+    match &typo["lineHeight"] {
+        Value::String(s) if s.ends_with('%') => Some(s.trim_end_matches('%').parse::<f64>().ok()? / 100.0 * px(&typo["fontSize"])?),
+        v => px(v),
+    }
+}
+
 fn typography_classes(node: &Value, typo: &Value, classes: &mut Vec<String>) {
     // Figma bullets hang in the text box's own indent, which counts toward its width.
     // ponytail: 1.5em indent calibrated on Lato 16px samples; ORDERED numbers are not rendered (the spec has no counter value).
@@ -425,10 +427,12 @@ fn node_to_tailwind_classes(node: &Value) -> Vec<String> {
         classes.push(format!("left-[{}px]", number(pos["x"].as_f64().unwrap_or(0.0))));
         classes.push(format!("top-[{}px]", number(pos["y"].as_f64().unwrap_or(0.0))));
     }
-    if children.is_some_and(|c| c.iter().any(|c| c["position"]["type"] == "absolute")) {
+    // `absolute` already is a containing block, and Tailwind emits `.relative` after `.absolute`,
+    // so adding both would pull the layer back into the flow.
+    if !classes.iter().any(|c| c == "absolute") && children.is_some_and(|c| c.iter().any(|c| c["position"]["type"] == "absolute")) {
         classes.push("relative".into());
     }
-    if let Some(layout) = node.get("layout") { layout_classes(layout, &mut classes); }
+    if let Some(layout) = node.get("layout") { layout_classes(layout, node["gapToken"].as_str(), node["paddingToken"].as_str(), &mut classes); }
     sizing_classes(node, &mut classes);
 
     if let Some(op) = node["opacity"].as_f64().filter(|o| *o < 1.0) {
@@ -475,7 +479,11 @@ fn node_to_tailwind_classes(node: &Value) -> Vec<String> {
 
     if let Some(r) = node.get("borderRadius").and_then(box4) {
         let r = if node_type == "ELLIPSE" { [9999.0; 4] } else { r };
-        classes.extend(radius_class(r, width, height));
+        let class = radius_class(r, width, height);
+        // A uniform radius bound to a token follows it (and its mode); pills and mixed corners stay literal.
+        let var = node["radiusToken"].as_str().filter(|_| node_type != "ELLIPSE" && r.iter().all(|v| (v - r[0]).abs() < 0.01) && class.as_deref() != Some("rounded-full"))
+            .and_then(|t| token_var(t, &format!("{}px", number(r[0]))));
+        classes.extend(var.map(|v| format!("rounded-[{v}]")).or(class));
     } else if node_type == "ELLIPSE" {
         classes.push("rounded-full".into());
     }
@@ -545,7 +553,7 @@ fn generate_react_tailwind(context: &Value, component_name: &str) -> String {
     let logic = crate::mcp::state_engine::infer_component_logic(context, component_name);
 
     let mut jsx_buffer = String::new();
-    render_markup(context, &mut jsx_buffer, 2, Dialect::Jsx);
+    render_markup(context, &mut jsx_buffer, 2, Dialect::Jsx, &Assets::new());
 
     let mut state_decls = String::new();
     for st in &logic.states {
@@ -570,7 +578,7 @@ fn generate_react_tailwind(context: &Value, component_name: &str) -> String {
     )
 }
 
-fn render_markup(node: &Value, out: &mut String, indent_level: usize, d: Dialect) {
+fn render_markup(node: &Value, out: &mut String, indent_level: usize, d: Dialect, assets: &Assets) {
     // Mask layers clip their siblings (parent gets overflow-hidden); they don't paint.
     if node["isMask"] == true { return; }
     let indent = "  ".repeat(indent_level);
@@ -585,11 +593,44 @@ fn render_markup(node: &Value, out: &mut String, indent_level: usize, d: Dialect
         "div"
     };
 
-    let classes = node_to_tailwind_classes(node);
+    let mut classes = node_to_tailwind_classes(node);
+    // Figma centres a layer that fills its parent up to a max width; CSS would leave it at the start.
+    if classes.iter().any(|c| c.starts_with("max-w-[")) {
+        if classes.iter().any(|c| c == "self-stretch") { classes.push("w-full".into()); }
+        classes.push("mx-auto".into());
+    }
+    // `outline` alone is 1px only in Tailwind 4; the CDN (v3) falls back to the browser's 3px.
+    if classes.iter().any(|c| c == "outline") && !classes.iter().any(|c| c.starts_with("outline-[") && c.ends_with("px]")) {
+        classes.push("outline-1".into());
+    }
     let attr = if d == Dialect::Jsx { "className" } else { "class" };
+    // Icons, logos and image fills are the real exported SVG / PNG, never a coloured box.
+    if let Some(asset) = node["id"].as_str().and_then(|id| assets.get(id)) {
+        let indent = "  ".repeat(indent_level);
+        match asset {
+            Asset::Svg(_) | Asset::SvgFile(_) => {
+                classes.retain(|c| !c.starts_with("bg-") && !c.starts_with("[background:"));
+                // A hugging box has no w/h class; pin it to the layer's own size so the svg cannot grow.
+                let size = node.get("size");
+                for (axis, key) in [("w", "width"), ("h", "height")] {
+                    if !classes.iter().any(|c| c.starts_with(&format!("{axis}-"))) {
+                        if let Some(v) = size.and_then(|s| s[key].as_f64()) { classes.push(format!("{axis}-[{}px] shrink-0", number(v))); }
+                    }
+                }
+                classes.push("[&>svg]:block [&>svg]:w-full [&>svg]:h-full".into());
+                let inner = match asset { Asset::SvgFile(path) => format!("<img src=\"{path}\" alt=\"\" class=\"block w-full h-full\">"), Asset::Svg(svg) => svg.clone(), Asset::Image(_) => String::new() };
+                out.push_str(&format!("{indent}<div {attr}=\"{}\">{inner}</div>\n", classes.join(" ")));
+            }
+            Asset::Image(uri) => {
+                if !classes.iter().any(|c| c.starts_with("bg-cover") || c.starts_with("bg-contain")) { classes.push("bg-cover bg-center".into()); }
+                out.push_str(&format!("{indent}<div {attr}=\"{}\" style=\"background-image:url({uri})\"></div>\n", classes.join(" ")));
+            }
+        }
+        return;
+    }
     let class_attr = if classes.is_empty() { String::new() } else { format!(" {attr}=\"{}\"", classes.join(" ")) };
     let node_id = match (d, node["id"].as_str()) {
-        (Dialect::Annotated, Some(id)) => format!(" data-node-id=\"{}\"", escape_text(id, d).replace('"', "&quot;")),
+        (Dialect::Html, Some(id)) => format!(" data-node-id=\"{}\"", escape_text(id, d).replace('"', "&quot;")),
         _ => String::new(),
     };
     let attrs = format!("{class_attr}{}{node_id}", image_attr(node));
@@ -604,7 +645,7 @@ fn render_markup(node: &Value, out: &mut String, indent_level: usize, d: Dialect
     if children.is_some() || note.is_some() {
         out.push_str(&format!("{indent}<{tag}{attrs}>\n"));
         for child in children.into_iter().flatten() {
-            render_markup(child, out, indent_level + 1, d);
+            render_markup(child, out, indent_level + 1, d, assets);
         }
         if let Some(note) = note { out.push_str(&format!("{indent}  {note}\n")); }
         out.push_str(&format!("{indent}</{tag}>\n"));
@@ -618,620 +659,122 @@ fn render_markup(node: &Value, out: &mut String, indent_level: usize, d: Dialect
     }
 }
 
-// ── React + Shadcn/UI Component Generator ─────────────────────────────────────
+// ── Plain HTML Generator ─────────────────────────────────────────────────────
 
-#[derive(Default)]
-struct ShadcnImports {
-    button: bool,
-    badge: bool,
-    card: bool,
-    input: bool,
-    avatar: bool,
-    switch: bool,
-    checkbox: bool,
-    separator: bool,
+/// Svg is inlined markup, SvgFile a path to the stored file; Image is a data URI or a path.
+pub enum Asset { Svg(String), SvgFile(String), Image(String) }
+pub type Assets = std::collections::HashMap<String, Asset>;
+
+const VECTORS: [&str; 4] = ["VECTOR", "BOOLEAN_OPERATION", "STAR", "POLYGON"];
+const SHAPES: [&str; 6] = ["VECTOR", "BOOLEAN_OPERATION", "STAR", "POLYGON", "LINE", "ELLIPSE"];
+
+/// An auto-layout frame with padding is page structure (a header around a logo), not an icon:
+/// its vector child is the asset, so the padding and alignment stay real CSS.
+fn padded_layout(node: &Value) -> bool {
+    node.pointer("/layout/padding").and_then(Value::as_str).and_then(|p| box4(&json!(p))).is_some_and(|b| b.iter().any(|v| *v > 0.0))
 }
 
-fn generate_shadcn_react(context: &Value, component_name: &str) -> String {
-    let mut imports = ShadcnImports::default();
-    let mut jsx_buffer = String::new();
-    render_shadcn_node(context, &mut jsx_buffer, 2, &mut imports);
-
-    let mut import_lines = vec!["import React from 'react';".to_string()];
-    if imports.button {
-        import_lines.push("import { Button } from '@/components/ui/button';".to_string());
-    }
-    if imports.badge {
-        import_lines.push("import { Badge } from '@/components/ui/badge';".to_string());
-    }
-    if imports.card {
-        import_lines.push("import { Card } from '@/components/ui/card';".to_string());
-    }
-    if imports.input {
-        import_lines.push("import { Input } from '@/components/ui/input';".to_string());
-    }
-    if imports.avatar {
-        import_lines.push("import { Avatar, AvatarFallback } from '@/components/ui/avatar';".to_string());
-    }
-    if imports.switch {
-        import_lines.push("import { Switch } from '@/components/ui/switch';".to_string());
-    }
-    if imports.checkbox {
-        import_lines.push("import { Checkbox } from '@/components/ui/checkbox';".to_string());
-    }
-    if imports.separator {
-        import_lines.push("import { Separator } from '@/components/ui/separator';".to_string());
-    }
-
-    format!(
-        "{imports}\n\ninterface {name}Props {{\n  className?: string;\n}}\n\nexport const {name}: React.FC<{name}Props> = ({{\n  className = '',\n}}) => {{\n  return (\n{jsx}\n  );\n}};\n\nexport default {name};\n",
-        imports = import_lines.join("\n"),
-        name = component_name,
-        jsx = jsx_buffer
-    )
-}
-
-fn extract_variant_string(node: &Value) -> Option<String> {
-    if let Some(v) = node.get("variant") {
-        if let Some(s) = v.as_str() {
-            return Some(s.to_lowercase());
-        }
-        if let Some(map) = v.as_object() {
-            for (_, val) in map {
-                if let Some(s) = val.as_str() {
-                    let s_low = s.to_lowercase();
-                    if s_low.contains("destructive") || s_low.contains("secondary") || s_low.contains("outline") || s_low.contains("ghost") || s_low.contains("link") || s_low.contains("primary") {
-                        return Some(s_low);
-                    }
-                }
-            }
-        }
-    }
-    if let Some(lbl) = node.get("variantLabel").and_then(|v| v.as_str()) {
-        return Some(lbl.to_lowercase());
-    }
-    if let Some(tok) = node.get("fillToken").and_then(|v| v.as_str()) {
-        return Some(tok.to_lowercase());
-    }
-    None
-}
-
-fn extract_prop_string(node: &Value, prop_name: &str) -> Option<String> {
-    if let Some(props) = node.get("props").and_then(|p| p.as_object()) {
-        for (k, v) in props {
-            if k.to_lowercase() == prop_name.to_lowercase() {
-                if let Some(s) = v.as_str() {
-                    return Some(s.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-fn is_light_or_empty(fill: &str) -> bool {
-    fill.is_empty() || fill == "transparent" || Rgba::parse(&json!(fill)).is_ok_and(|c| c.0[3] == 0.0 || c.0[..3].iter().all(|v| *v >= 0.99))
-}
-
-fn render_shadcn_node(node: &Value, out: &mut String, indent_level: usize, imports: &mut ShadcnImports) {
-    let indent = "  ".repeat(indent_level);
-    let node_type = node.get("type").and_then(|v| v.as_str()).unwrap_or("FRAME");
-    let role = node.get("role").and_then(|v| v.as_str()).unwrap_or("");
-    let is_container = node_type != "TEXT";
-    let label_of = |fallback: &str| escape_text(&extract_prop_string(node, "label")
-        .or_else(|| extract_prop_string(node, "text"))
-        .or_else(|| find_child_text(node))
-        .unwrap_or_else(|| fallback.to_string()), Dialect::Jsx);
-
-    // 1. Detect Button
-    if is_container && (role == "button" || name_has(node, &["button", "btn"])) {
-        imports.button = true;
-        let variant_hint = extract_variant_string(node).unwrap_or_default();
-        let fill = node.get("fill").and_then(|v| v.as_str()).unwrap_or("");
-        let has_stroke = node.get("stroke").is_some();
-        let variant = if variant_hint.contains("destructive") || variant_hint.contains("danger") {
-            "destructive"
-        } else if variant_hint.contains("outline") || (has_stroke && is_light_or_empty(fill)) {
-            "outline"
-        } else if variant_hint.contains("secondary") {
-            "secondary"
-        } else if variant_hint.contains("ghost") || (fill.is_empty() && !has_stroke) {
-            "ghost"
-        } else if variant_hint.contains("link") {
-            "link"
-        } else {
-            "default"
-        };
-        let label = label_of("Button");
-        if variant == "default" {
-            out.push_str(&format!("{}<Button>{}</Button>\n", indent, label));
-        } else {
-            out.push_str(&format!("{}<Button variant=\"{}\">{}</Button>\n", indent, variant, label));
-        }
-        return;
-    }
-
-    // 2. Detect Badge
-    if is_container && (role == "badge" || name_has(node, &["badge", "tag", "pill", "chip"])) {
-        imports.badge = true;
-        let label = label_of("Badge");
-        let variant_hint = extract_variant_string(node).unwrap_or_default();
-        let variant = ["secondary", "destructive", "outline"].into_iter().find(|v| variant_hint.contains(v))
-            .or_else(|| variant_hint.contains("danger").then_some("destructive"));
-        match variant {
-            Some(v) => out.push_str(&format!("{}<Badge variant=\"{}\">{}</Badge>\n", indent, v, label)),
-            None => out.push_str(&format!("{}<Badge>{}</Badge>\n", indent, label)),
-        }
-        return;
-    }
-
-    // 3. Detect Avatar (no invented image URL; the fallback shows initials)
-    if is_container && (role == "avatar" || name_has(node, &["avatar", "userpic"])) {
-        imports.avatar = true;
-        let fallback = escape_text(&extract_prop_string(node, "initials").or_else(|| find_child_text(node)).unwrap_or_default(), Dialect::Jsx);
-        out.push_str(&format!("{indent}<Avatar>\n{indent}  <AvatarFallback>{fallback}</AvatarFallback>\n{indent}</Avatar>\n"));
-        return;
-    }
-
-    // 4. Detect Switch
-    if is_container && (role == "switch" || name_has(node, &["switch", "toggle"])) {
-        imports.switch = true;
-        out.push_str(&format!("{}<Switch />\n", indent));
-        return;
-    }
-
-    // 5. Detect Checkbox
-    if is_container && (role == "checkbox" || name_has(node, &["checkbox"])) {
-        imports.checkbox = true;
-        out.push_str(&format!("{}<Checkbox />\n", indent));
-        return;
-    }
-
-    // 6. Detect Divider / Separator
-    if role == "divider" || name_has(node, &["divider", "separator"]) {
-        imports.separator = true;
-        out.push_str(&format!("{}<Separator />\n", indent));
-        return;
-    }
-
-    // 7. Detect Input
-    if is_container && (role == "input" || name_has(node, &["input", "textfield", "searchbar"])) {
-        imports.input = true;
-        let placeholder = extract_prop_string(node, "placeholder")
-            .or_else(|| extract_prop_string(node, "label"))
-            .or_else(|| find_child_text(node))
-            .unwrap_or_default();
-        out.push_str(&format!("{}<Input placeholder={} />\n", indent, serde_json::to_string(&placeholder).unwrap()));
-        return;
-    }
-
-    let classes = node_to_tailwind_classes(node);
-    let class_attr = if classes.is_empty() { String::new() } else { format!(" className=\"{}\"", classes.join(" ")) };
-
-    // 8. Detect Card
-    let tag = if (role == "card" || name_has(node, &["card"])) && (node_type == "FRAME" || node_type == "INSTANCE") {
-        imports.card = true;
-        "Card"
-    } else if node_type == "TEXT" {
-        "span"
-    } else {
-        "div"
-    };
-
-    if node_type == "TEXT" {
-        let name = node["name"].as_str().unwrap_or("");
-        out.push_str(&format!("{indent}<{tag}{class_attr}>{}</{tag}>\n", text_markup(node, Dialect::Jsx, name)));
-        return;
-    }
-
-    let children = node["children"].as_array().filter(|c| !c.is_empty());
-    let note = not_loaded_comment(node, Dialect::Jsx);
-    if children.is_some() || note.is_some() {
-        out.push_str(&format!("{indent}<{tag}{class_attr}>\n"));
-        for child in children.into_iter().flatten() {
-            render_shadcn_node(child, out, indent_level + 1, imports);
-        }
-        if let Some(note) = note { out.push_str(&format!("{indent}  {note}\n")); }
-        out.push_str(&format!("{indent}</{tag}>\n"));
-        return;
-    }
-
-    out.push_str(&format!("{indent}<{tag}{class_attr} />\n"));
-}
-
-fn find_child_text(node: &Value) -> Option<String> {
-    if let Some(c) = node.get("characters").and_then(|v| v.as_str()) {
-        return Some(c.to_string());
-    }
-    if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
-        for child in children {
-            if let Some(txt) = find_child_text(child) {
-                return Some(txt);
-            }
-        }
-    }
-    None
-}
-
-// ── Clean Spec / Token-Pruned AST Generator ──────────────────────────────────
-
-pub fn prune_ast_node(node: &Value) -> Value {
-    if let Some(obj) = node.as_object() {
-        let mut pruned = serde_json::Map::new();
-
-        for (k, v) in obj {
-            match k.as_str() {
-                "visible" => { if v.as_bool() == Some(false) { pruned.insert(k.clone(), v.clone()); } }
-                "opacity" => { if let Some(op) = v.as_f64() { if (op - 1.0).abs() > 0.01 { pruned.insert(k.clone(), v.clone()); } } }
-                "blendMode" => { if v.as_str() != Some("PASS_THROUGH") { pruned.insert(k.clone(), v.clone()); } }
-                "padding" => {
-                    if let Some(pad_str) = v.as_str() {
-                        if pad_str != "0px 0px 0px 0px" && pad_str != "0 0 0 0" {
-                            pruned.insert(k.clone(), v.clone());
-                        }
-                    } else if !v.is_null() {
-                        pruned.insert(k.clone(), v.clone());
-                    }
-                }
-                "borderRadius" => {
-                    if let Some(r_str) = v.as_str() {
-                        if r_str != "0px" && r_str != "0" {
-                            pruned.insert(k.clone(), v.clone());
-                        }
-                    }
-                }
-                "children" => {
-                    if let Some(arr) = v.as_array() {
-                        if !arr.is_empty() {
-                            let pruned_children: Vec<Value> = arr.iter().map(prune_ast_node).collect();
-                            pruned.insert(k.clone(), Value::Array(pruned_children));
-                        }
-                    }
-                }
-                _ => {
-                    if !v.is_null() {
-                        pruned.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-        }
-        return Value::Object(pruned);
-    }
-    node.clone()
-}
-
-fn generate_clean_spec(context: &Value) -> String {
-    let mut out = String::new();
-    render_clean_spec_node(context, &mut out, 0);
-    out
-}
-
-fn render_clean_spec_node(node: &Value, out: &mut String, indent_level: usize) {
-    let indent = "  ".repeat(indent_level);
-    let name = escape_text(node.get("name").and_then(|v| v.as_str()).unwrap_or("Layer"), Dialect::Html).replace('"', "&quot;");
-    let node_type = node.get("type").and_then(|v| v.as_str()).unwrap_or("FRAME");
-
-    let mut attrs = Vec::new();
-    if let Some(fill) = node.get("fill").and_then(|v| v.as_str()) {
-        attrs.push(format!("fill=\"{}\"", fill));
-    }
-    if let Some(layout) = node.get("layout") {
-        if let Some(dir) = layout.get("flexDirection").and_then(|v| v.as_str()) {
-            attrs.push(format!("flex=\"{}\"", dir));
-        }
-        if let Some(gap) = layout.get("gap").and_then(|v| v.as_str()) {
-            if gap != "0px" { attrs.push(format!("gap=\"{}\"", gap)); }
-        }
-    }
-    if let Some(radius) = node.get("borderRadius").and_then(|v| v.as_str()) {
-        if radius != "0px" { attrs.push(format!("radius=\"{}\"", radius)); }
-    }
-
-    let attr_str = if attrs.is_empty() { String::new() } else { format!(" {}", attrs.join(" ")) };
-
-    if node_type == "TEXT" {
-        let content = escape_text(node["characters"].as_str().unwrap_or(&name), Dialect::Html);
-        out.push_str(&format!("{}<Text name=\"{}\"{}>{}</Text>\n", indent, name, attr_str, content));
-        return;
-    }
-
-    let children = node.get("children").and_then(|v| v.as_array());
-    if let Some(child_nodes) = children {
-        if !child_nodes.is_empty() {
-            out.push_str(&format!("{}<{} name=\"{}\"{}>\n", indent, node_type, name, attr_str));
-            for child in child_nodes {
-                render_clean_spec_node(child, out, indent_level + 1);
-            }
-            out.push_str(&format!("{}</{}>\n", indent, node_type));
-            return;
-        }
-    }
-
-    out.push_str(&format!("{}<{} name=\"{}\"{} />\n", indent, node_type, name, attr_str));
-}
-
-/// Concrete colour for platforms without CSS variables (RN, SwiftUI).
-fn concrete_fill(node: &Value) -> Option<Rgba> {
-    let color = if node["type"] == "TEXT" {
-        solid_fill(node).or_else(|| node.pointer("/text/color").and_then(Value::as_str).filter(|c| !c.starts_with("var(")).map(str::to_string))
-    } else {
-        solid_fill(node)
-    }?;
-    Rgba::parse(&json!(color)).ok()
-}
-
-fn numeric_weight(typo: &Value) -> Option<u16> {
-    typo["fontWeightNumeric"].as_f64().map(|w| w as u16).or_else(|| {
-        let s = typo["fontWeight"].as_str()?.to_lowercase().replace([' ', '-'], "").replace("italic", "");
-        Some(match s.as_str() {
-            "thin" => 100, "extralight" | "ultralight" => 200, "light" => 300, "medium" => 500,
-            "semibold" | "demibold" => 600, "bold" => 700, "extrabold" | "ultrabold" => 800, "black" | "heavy" => 900,
-            _ => 400,
-        })
+fn shape_only(node: &Value) -> bool {
+    let kids = node["children"].as_array().map(Vec::as_slice).unwrap_or_default();
+    !kids.is_empty() && kids.iter().all(|k| {
+        let ty = k["type"].as_str().unwrap_or("");
+        SHAPES.contains(&ty) || (ty != "TEXT" && shape_only(k))
     })
 }
 
-fn line_height_px(typo: &Value) -> Option<f64> {
-    match &typo["lineHeight"] {
-        Value::String(s) if s.ends_with('%') => Some(s.trim_end_matches('%').parse::<f64>().ok()? / 100.0 * px(&typo["fontSize"])?),
-        v => px(v),
-    }
+fn has_vector(node: &Value) -> bool {
+    VECTORS.contains(&node["type"].as_str().unwrap_or("")) || node["children"].as_array().into_iter().flatten().any(has_vector)
 }
 
-// ── React Native Generator ───────────────────────────────────────────────────
-
-fn generate_react_native(context: &Value, component_name: &str) -> String {
-    let mut buffer = String::new();
-    render_rn_node(context, &mut buffer, 2);
-
-    format!(
-        "import React from 'react';\nimport {{ View, Text, TouchableOpacity }} from 'react-native';\n\ninterface {name}Props {{\n  style?: any;\n}}\n\nexport const {name}: React.FC<{name}Props> = ({{\n  style,\n}}) => {{\n  return (\n{content}\n  );\n}};\n\nexport default {name};\n",
-        name = component_name,
-        content = buffer
-    )
-}
-
-fn rn_style(node: &Value) -> Vec<String> {
-    let mut s = Vec::new();
-    let mut push = |k: &str, v: String| s.push(format!("{k}: {v}"));
-    let quote = |v: &str| format!("'{v}'");
-    let (w, h) = node_size(node);
-    if let Some(layout) = node.get("layout").filter(|l| l["display"] == "flex") {
-        if layout["flexDirection"] == "row" { push("flexDirection", quote("row")); }
-        if layout["wrap"] == "wrap" { push("flexWrap", quote("wrap")); }
-        if let Some(g) = px(&layout["gap"]).filter(|g| *g > 0.0) { push("gap", number(g)); }
-        if let Some(g) = px(&layout["rowGap"]).filter(|g| *g > 0.0) { push("rowGap", number(g)); }
-        for key in ["alignItems", "justifyContent"] {
-            if let Some(v) = layout[key].as_str().filter(|v| *v != "flex-start") { push(key, quote(v)); }
+/// Layers that must be exported instead of drawn from CSS: vector artwork (icons, logos) as SVG,
+/// childless image fills as PNG. Topmost layer only; the root frame itself is never an asset.
+pub fn asset_targets(context: &Value) -> Vec<(String, bool)> {
+    fn walk(node: &Value, root: bool, out: &mut Vec<(String, bool)>) {
+        let (ty, id) = (node["type"].as_str().unwrap_or(""), node["id"].as_str());
+        if let (false, Some(id)) = (root || node["isMask"] == true, id) {
+            if VECTORS.contains(&ty) || (ty != "TEXT" && !padded_layout(node) && shape_only(node) && has_vector(node)) { out.push((id.to_string(), true)); return; }
+            let image = node["paintData"].as_array().into_iter().flatten().any(|p| p["type"] == "IMAGE" && p["visible"] != false);
+            if image && node["children"].as_array().is_none_or(|c| c.is_empty()) { out.push((id.to_string(), false)); return; }
         }
-        if let Some([t, r, b, l]) = layout.get("padding").and_then(box4) {
-            for (k, v) in [("paddingTop", t), ("paddingRight", r), ("paddingBottom", b), ("paddingLeft", l)] {
-                if v > 0.0 { push(k, number(v)); }
+        for c in node["children"].as_array().into_iter().flatten() { walk(c, false, out); }
+    }
+    let mut out = Vec::new();
+    walk(&normalize_html(context), true, &mut out);
+    out
+}
+
+/// Colours as the node's own resolved value (its variable mode). A bound token becomes
+/// `var(--token)` (or its mode variable) when a token table is active and the value matches one of
+/// its modes; otherwise the literal stays, so a page never shows the wrong mode's value.
+fn literal_colors(node: &Value) -> Value {
+    let mut out = node.clone();
+    if let Some(obj) = out.as_object_mut() {
+        let literal = node["paintData"].as_array().into_iter().flatten()
+            .rfind(|p| p["type"] == "SOLID" && p["visible"] != false).and_then(|p| p["color"].as_str().map(str::to_string));
+        // `var(--x)/20` cannot carry an alpha in Tailwind 3, so a fill with its own opacity stays literal.
+        let fill_var = || node["fillToken"].as_str().filter(|_| node["fillOpacity"].is_null()).zip(literal.as_deref()).and_then(|(t, l)| token_var(t, l));
+        let resolved = || fill_var().or_else(|| literal.clone());
+        if node["fill"].as_str().is_some_and(|f| f.contains("var(")) {
+            match resolved() { Some(c) => { obj.insert("fill".into(), json!(c)); } None => { obj.remove("fill"); } }
+        }
+        if let Some(t) = obj.get_mut("text").and_then(Value::as_object_mut) {
+            if t.get("color").and_then(Value::as_str).is_some_and(|c| c.contains("var(")) {
+                match resolved() { Some(c) => { t.insert("color".into(), json!(c)); } None => { t.remove("color"); } }
             }
         }
-    }
-    if let Some(pos) = node.get("position").filter(|p| p["type"] == "absolute") {
-        push("position", quote("absolute"));
-        push("left", number(pos["x"].as_f64().unwrap_or(0.0)));
-        push("top", number(pos["y"].as_f64().unwrap_or(0.0)));
-    }
-    let parent = node["_parentFlow"].as_str();
-    let explicit_box = LEAF_SHAPES.contains(&node["type"].as_str().unwrap_or("")) || node["position"]["type"] == "absolute";
-    for (axis, size, key) in [("horizontal", w, "width"), ("vertical", h, "height")] {
-        let main = matches!((axis, parent), ("horizontal", Some("row")) | ("vertical", Some("column")));
-        match node.pointer(&format!("/sizing/{axis}")).and_then(Value::as_str) {
-            Some("FILL") if main => push("flex", "1".into()),
-            Some("FILL") if parent.is_some() => push("alignSelf", quote("stretch")),
-            Some("FILL") => push(key, quote("100%")),
-            Some("FIXED") => push(key, number(size)),
-            None if explicit_box && size > 0.0 => push(key, number(size)),
-            _ => {}
+        if let (Some(token), Some(stroke)) = (node["strokeToken"].as_str(), obj.get_mut("stroke").and_then(Value::as_object_mut)) {
+            let var = stroke.get("color").and_then(Value::as_str).filter(|_| node["strokeOpacity"].is_null() && stroke.get("opacity").is_none_or(Value::is_null)).and_then(|c| token_var(token, c));
+            if let Some(var) = var { stroke.insert("color".into(), json!(var)); }
+        }
+        if let Some(kids) = obj.get_mut("children").and_then(Value::as_array_mut) {
+            for k in kids.iter_mut() { *k = literal_colors(k); }
         }
     }
-    if node["type"] != "TEXT" {
-        if let Some(c) = concrete_fill(node) { push("backgroundColor", quote(&c.css())); }
-    }
-    if let Some(r) = node.get("borderRadius").and_then(box4) {
-        if r.iter().all(|v| (v - r[0]).abs() < 0.01) {
-            if r[0] > 0.0 { push("borderRadius", number(r[0])); }
-        } else {
-            for (k, v) in ["borderTopLeftRadius", "borderTopRightRadius", "borderBottomRightRadius", "borderBottomLeftRadius"].iter().zip(r) {
-                push(k, number(v));
-            }
-        }
-    }
-    if let Some(stroke) = node.get("stroke") {
-        if let Some(c) = stroke["color"].as_str() {
-            push("borderWidth", number(stroke["weight"].as_f64().unwrap_or(1.0)));
-            push("borderColor", quote(c));
-        }
-    }
-    if let Some(op) = node["opacity"].as_f64().filter(|o| *o < 1.0) { push("opacity", number(op)); }
-    if node["clipsContent"] == true { push("overflow", quote("hidden")); }
-    if let Some(t) = node.get("text").filter(|t| t.is_object()) {
-        if let Some(fs) = px(&t["fontSize"]) { push("fontSize", number(fs)); }
-        if let Some(wt) = numeric_weight(t) { push("fontWeight", quote(&wt.to_string())); }
-        if let Some(f) = t["fontFamily"].as_str() { push("fontFamily", serde_json::to_string(f).unwrap()); }
-        if let Some(lh) = line_height_px(t) { push("lineHeight", number(lh)); }
-        if let Some(ls) = px(&t["letterSpacing"]).filter(|v| *v != 0.0) { push("letterSpacing", number(ls)); }
-        if let Some(c) = concrete_fill(node) { push("color", quote(&c.css())); }
-        if let Some(a) = t["align"].as_str().filter(|a| *a != "left") { push("textAlign", quote(if a == "justified" { "justify" } else { a })); }
-        if let Some(tt) = t["textTransform"].as_str() { push("textTransform", quote(tt)); }
-        match t["textDecoration"].as_str() {
-            Some("UNDERLINE") => push("textDecorationLine", quote("underline")),
-            Some("STRIKETHROUGH") => push("textDecorationLine", quote("line-through")),
-            _ => {}
-        }
-    }
-    s
+    out
 }
 
-fn render_rn_node(node: &Value, out: &mut String, indent_level: usize) {
-    if node["isMask"] == true { return; }
-    let indent = "  ".repeat(indent_level);
-    let node_type = node.get("type").and_then(|v| v.as_str()).unwrap_or("FRAME");
-    let name = node.get("name").and_then(|v| v.as_str()).unwrap_or("");
+fn normalize_html(context: &Value) -> Value {
+    literal_colors(&normalize(context.get("context").unwrap_or(context), None))
+}
 
-    let tag = if node_type == "TEXT" {
-        "Text"
-    } else if node["role"] == "button" || name_has(node, &["button", "btn"]) {
-        "TouchableOpacity"
-    } else {
-        "View"
+/// One exported page plus the shared CSS it needs: token variables and font-class rules.
+pub struct Page {
+    pub html: String,
+    pub vars: std::collections::BTreeMap<String, String>,
+    pub fonts: std::collections::BTreeMap<String, String>,
+}
+
+/// A complete page: Tailwind CDN, font stacks with fallbacks, the exported assets. With `links`
+/// (hrefs of tokens.css and fonts.css) the CSS is shared and the page only links it; without,
+/// the page is self-contained.
+pub fn generate_html_page(context: &Value, assets: &Assets, tokens: Option<TokenTable>, links: Option<(&str, &str)>) -> Result<Page, String> {
+    let (rendered, vars) = with_tokens(tokens, || {
+        let root = normalize_html(context);
+        let mut body = String::new();
+        render_markup(&root, &mut body, 1, Dialect::Html, assets);
+        (root["name"].as_str().unwrap_or("Figma frame").to_string(), body)
+    });
+    let (name, body) = rendered;
+    let title = escape_text(&name, Dialect::Html);
+    // font-['Avenir_Next_LT_Pro'] has no fallback; give each family a class with a real stack.
+    let font = regex::Regex::new(r"font-\['([^']+)'\]").map_err(|e| e.to_string())?;
+    let mut fonts = std::collections::BTreeMap::new();
+    let body = font.replace_all(&body, |c: &regex::Captures| {
+        let family = c[1].replace('_', " ");
+        let class = format!("ff-{}", family.to_lowercase().replace(' ', "-"));
+        fonts.insert(class.clone(), format!(".{class}{{font-family:'{family}',-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Helvetica,Arial,sans-serif}}"));
+        class
+    }).into_owned();
+    let css = match links {
+        Some((tokens, fonts)) => format!("<link rel=\"stylesheet\" href=\"{tokens}\">\n<link rel=\"stylesheet\" href=\"{fonts}\">\n<style>body{{margin:0;-webkit-font-smoothing:antialiased}}</style>\n"),
+        None => format!("<style>\nbody{{margin:0;-webkit-font-smoothing:antialiased}}\n{}{}</style>\n", crate::mcp::shared_css::merge_tokens("", &vars), fonts.values().map(|r| format!("{r}\n")).collect::<String>()),
     };
-    let style = rn_style(node);
-    let style_attr = if style.is_empty() { String::new() } else { format!(" style={{{{ {} }}}}", style.join(", ")) };
-
-    if node_type == "TEXT" {
-        let content = node["characters"].as_str().unwrap_or(name);
-        let lines = node.pointer("/text/truncate").and_then(Value::as_u64).map(|n| format!(" numberOfLines={{{n}}}")).unwrap_or_default();
-        out.push_str(&format!("{indent}<{tag}{style_attr}{lines}>{}</{tag}>\n", escape_text(content, Dialect::Jsx)));
-        return;
-    }
-
-    let children = node["children"].as_array().filter(|c| !c.is_empty());
-    let note = not_loaded_comment(node, Dialect::Jsx);
-    if children.is_some() || note.is_some() {
-        out.push_str(&format!("{indent}<{tag}{style_attr}>\n"));
-        for child in children.into_iter().flatten() {
-            render_rn_node(child, out, indent_level + 1);
-        }
-        if let Some(note) = note { out.push_str(&format!("{indent}  {note}\n")); }
-        out.push_str(&format!("{indent}</{tag}>\n"));
-        return;
-    }
-
-    out.push_str(&format!("{indent}<{tag}{style_attr} />\n"));
+    let html = format!("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>{title}</title>\n<script src=\"https://cdn.tailwindcss.com\"></script>\n{css}</head>\n<body>\n{body}</body>\n</html>\n");
+    Ok(Page { html, vars, fonts })
 }
 
-// ── Vue 3 SFC Generator ──────────────────────────────────────────────────────
-
-fn generate_vue_tailwind(context: &Value, _component_name: &str) -> String {
-    let mut template_buffer = String::new();
-    render_markup(context, &mut template_buffer, 1, Dialect::Vue);
-
-    format!(
-        "<script setup lang=\"ts\">\n// Generated by Figma Rust MCP (https://github.com/BuiHung1612/figma-mcp)\n</script>\n\n<template>\n{template}</template>\n",
-        template = template_buffer
-    )
-}
-
-// ── Plain HTML Generator ─────────────────────────────────────────────────────
-
-fn generate_html_tailwind(context: &Value, d: Dialect) -> String {
-    let mut buffer = String::new();
-    render_markup(context, &mut buffer, 0, d);
-    buffer
-}
-
-// ── SwiftUI Generator ────────────────────────────────────────────────────────
-
-fn generate_swiftui(context: &Value, component_name: &str) -> String {
-    let mut body_buffer = String::new();
-    render_swiftui_node(context, &mut body_buffer, 2);
-
-    format!(
-        "import SwiftUI\n\n// Generated by Figma Rust MCP (https://github.com/BuiHung1612/figma-mcp)\nstruct {name}: View {{\n    var body: some View {{\n{body}    }}\n}}\n\n#Preview {{\n    {name}()\n}}\n",
-        name = component_name,
-        body = body_buffer
-    )
-}
-
-fn swift_color(c: Rgba) -> String {
-    let [r, g, b, a] = c.0;
-    format!("Color(red: {}, green: {}, blue: {}, opacity: {})", number(r), number(g), number(b), number(a))
-}
-
-fn swift_modifiers(node: &Value, indent: &str, out: &mut String) {
-    let (w, h) = node_size(node);
-    let mut m = Vec::new();
-    if let Some([t, r, b, l]) = node.pointer("/layout/padding").and_then(box4).filter(|p| p.iter().any(|v| *v > 0.0)) {
-        m.push(format!(".padding(EdgeInsets(top: {}, leading: {}, bottom: {}, trailing: {}))", number(t), number(l), number(b), number(r)));
-    }
-    let sizing = |axis: &str| node.pointer(&format!("/sizing/{axis}")).and_then(Value::as_str);
-    let explicit_box = LEAF_SHAPES.contains(&node["type"].as_str().unwrap_or("")) || node["position"]["type"] == "absolute";
-    let fixed = |axis: &str, size: f64| (sizing(axis) == Some("FIXED") || (sizing(axis).is_none() && explicit_box)) && size > 0.0;
-    match (fixed("horizontal", w), fixed("vertical", h)) {
-        (true, true) => m.push(format!(".frame(width: {}, height: {})", number(w), number(h))),
-        (true, false) => m.push(format!(".frame(width: {})", number(w))),
-        (false, true) => m.push(format!(".frame(height: {})", number(h))),
-        _ => {}
-    }
-    if sizing("horizontal") == Some("FILL") { m.push(".frame(maxWidth: .infinity)".into()); }
-    if sizing("vertical") == Some("FILL") { m.push(".frame(maxHeight: .infinity)".into()); }
-    let radius = node.get("borderRadius").and_then(box4).map(|r| r[0]).filter(|r| *r > 0.0);
-    if node["type"] != "TEXT" {
-        if let Some(c) = concrete_fill(node) { m.push(format!(".background({})", swift_color(c))); }
-    }
-    if let Some(r) = radius { m.push(format!(".clipShape(RoundedRectangle(cornerRadius: {}))", number(r))); }
-    if let Some(c) = node.pointer("/stroke/color").and_then(Value::as_str).and_then(|c| Rgba::parse(&json!(c)).ok()) {
-        let lw = node.pointer("/stroke/weight").and_then(Value::as_f64).unwrap_or(1.0);
-        m.push(format!(".overlay(RoundedRectangle(cornerRadius: {}).stroke({}, lineWidth: {}))", number(radius.unwrap_or(0.0)), swift_color(c), number(lw)));
-    }
-    if let Some(op) = node["opacity"].as_f64().filter(|o| *o < 1.0) { m.push(format!(".opacity({})", number(op))); }
-    if let Some(pos) = node.get("position").filter(|p| p["type"] == "absolute") {
-        m.push(format!(".offset(x: {}, y: {})", number(pos["x"].as_f64().unwrap_or(0.0)), number(pos["y"].as_f64().unwrap_or(0.0))));
-    }
-    for line in m { out.push_str(&format!("{indent}    {line}\n")); }
-}
-
-fn render_swiftui_node(node: &Value, out: &mut String, indent_level: usize) {
-    if node["isMask"] == true { return; }
-    let indent = "    ".repeat(indent_level);
-    let node_type = node.get("type").and_then(|v| v.as_str()).unwrap_or("FRAME");
-    let name = node.get("name").and_then(|v| v.as_str()).unwrap_or("");
-
-    if node_type == "TEXT" {
-        let content = node["characters"].as_str().unwrap_or(name);
-        out.push_str(&format!("{indent}Text({})\n", serde_json::to_string(content).unwrap()));
-        if let Some(t) = node.get("text").filter(|t| t.is_object()) {
-            if let Some(fs) = px(&t["fontSize"]) {
-                let weight = match numeric_weight(t).unwrap_or(400) {
-                    0..=150 => "thin", 151..=250 => "ultraLight", 251..=350 => "light", 351..=450 => "regular",
-                    451..=550 => "medium", 551..=650 => "semibold", 651..=750 => "bold", 751..=850 => "heavy", _ => "black",
-                };
-                out.push_str(&format!("{indent}    .font(.system(size: {}, weight: .{weight}))\n", number(fs)));
-            }
-            if let Some(ls) = px(&t["letterSpacing"]).filter(|v| *v != 0.0) { out.push_str(&format!("{indent}    .tracking({})\n", number(ls))); }
-            if let (Some(lh), Some(fs)) = (line_height_px(t), px(&t["fontSize"])) {
-                if lh > fs { out.push_str(&format!("{indent}    .lineSpacing({})\n", number(lh - fs))); }
-            }
-        }
-        if let Some(c) = concrete_fill(node) { out.push_str(&format!("{indent}    .foregroundColor({})\n", swift_color(c))); }
-        swift_modifiers(node, &indent, out);
-        return;
-    }
-
-    let children = node["children"].as_array().filter(|c| !c.is_empty());
-    if let Some(child_nodes) = children {
-        let layout = node.get("layout");
-        let row = layout.and_then(|l| l["flexDirection"].as_str()) == Some("row");
-        let spacing = layout.and_then(|l| px(&l["gap"])).unwrap_or(0.0);
-        let align = layout.and_then(|l| l["alignItems"].as_str()).unwrap_or("flex-start");
-        let header = match (layout.is_some(), row) {
-            // Frames without auto-layout place children absolutely.
-            (false, _) => "ZStack(alignment: .topLeading)".to_string(),
-            (true, true) => format!("HStack(alignment: .{}, spacing: {})", match align { "center" => "center", "flex-end" => "bottom", _ => "top" }, number(spacing)),
-            (true, false) => format!("VStack(alignment: .{}, spacing: {})", match align { "center" => "center", "flex-end" => "trailing", _ => "leading" }, number(spacing)),
-        };
-        out.push_str(&format!("{indent}{header} {{\n"));
-        for child in child_nodes {
-            render_swiftui_node(child, out, indent_level + 1);
-        }
-        out.push_str(&format!("{indent}}}\n"));
-        swift_modifiers(node, &indent, out);
-        return;
-    }
-
-    let shape = if node_type == "ELLIPSE" { "Ellipse()" } else { "Rectangle()" };
-    match concrete_fill(node) {
-        Some(c) => out.push_str(&format!("{indent}{shape}.fill({})\n", swift_color(c))),
-        None => out.push_str(&format!("{indent}{shape}.fill(Color.clear)\n")),
-    }
-    let mut leaf = node.clone();
-    leaf.as_object_mut().map(|o| o.remove("paintData"));
-    leaf.as_object_mut().map(|o| o.remove("fill"));
-    swift_modifiers(&leaf, &indent, out);
+pub fn generate_html_document(context: &Value, assets: &Assets) -> Result<String, String> {
+    generate_html_page(context, assets, None, None).map(|p| p.html)
 }
 
 #[cfg(test)]
@@ -1319,22 +862,75 @@ mod tests {
         let react = generate_code_from_context(&ctx, "react-tailwind", None).unwrap();
         assert!(react.contains(r#"{"Price {total} < 5"}"#), "{react}");
         let html = generate_code_from_context(&ctx, "html", None).unwrap();
+        assert!(html.starts_with("<!doctype html>") && html.contains("cdn.tailwindcss.com"), "{html}");
         assert!(html.contains("Price &#123;total} &lt; 5"), "{html}");
         assert!(html.contains("class=\"") && !html.contains("className") && !html.contains("/>"), "{html}");
-        let vue = generate_code_from_context(&ctx, "vue-tailwind", None).unwrap();
-        assert!(vue.contains("class=\"") && !vue.contains("className"));
-        let swift = generate_code_from_context(&json!({"type":"TEXT","name":"Q","text":{"content":"Say \"hi\"","fontSize":14}}), "swiftui", None).unwrap();
-        assert!(swift.contains(r#"Text("Say \"hi\"")"#) && swift.contains(".font(.system(size: 14"), "{swift}");
+        for other in ["react-native", "vue-tailwind", "swiftui", "react-shadcn", "clean-spec"] {
+            assert!(generate_code_from_context(&ctx, other, None).unwrap_err().contains("only 'html'"));
+        }
     }
 
     #[test]
-    fn shadcn_matches_whole_words_only() {
-        assert!(!name_has(&json!({"name":"Discard Dialog"}), &["card"]));
-        assert!(name_has(&json!({"name":"IconButton"}), &["button"]));
-        assert!(!name_has(&json!({"name":"Vintage"}), &["tag"]));
-        let ctx = json!({"type":"FRAME","name":"Stage","children":[{"type":"FRAME","name":"Primary Button","fill":"#111111","children":[{"type":"TEXT","characters":"Go"}]}]});
-        let code = generate_code_from_context(&ctx, "react-shadcn", None).unwrap();
-        assert!(code.contains("<Button>Go</Button>") && !code.contains("Badge"), "{code}");
+    fn html_uses_the_nodes_own_literal_colours_and_font_fallbacks() {
+        let ctx = json!({"name":"Card","type":"FRAME","fill":"var(--bg)","paintData":[{"type":"SOLID","color":"#ff0000"}],
+            "children":[{"type":"TEXT","name":"T","fill":"var(--t)","paintData":[{"type":"SOLID","color":"#00ff00"}],
+                "text":{"content":"Hi","fontFamily":"Avenir Next LT Pro","fontSize":14,"color":"var(--t)"}}]});
+        let html = generate_code_from_context(&ctx, "html", None).unwrap();
+        assert!(!html.contains("var(--"), "{html}");
+        assert!(html.contains("bg-[#ff0000]") && html.contains("text-[#00ff00]"), "{html}");
+        assert!(html.contains("ff-avenir-next-lt-pro") && html.contains(".ff-avenir-next-lt-pro{font-family:'Avenir Next LT Pro',"), "{html}");
+        assert!(!html.contains("font-['"), "{html}");
+    }
+
+    #[test]
+    fn layout_quirks_match_figma_in_the_browser() {
+        let ctx = json!({"id":"r","type":"FRAME","name":"R","layout":{"display":"flex","flexDirection":"column"},"children":[
+            {"id":"a","type":"FRAME","name":"Wrap","maxWidth":1548,"sizing":{"horizontal":"FILL","vertical":"HUG"},"position":{"type":"absolute","x":10,"y":20},
+                "layout":{"display":"flex","flexDirection":"row"},"children":[{"id":"b","type":"FRAME","name":"Abs","position":{"type":"absolute","x":1,"y":2}}]},
+            {"id":"c","type":"FRAME","name":"Btn","stroke":{"color":"#a7a7a7","weight":1},"size":{"width":10,"height":10}},
+            {"id":"t","type":"TEXT","name":"T","text":{"content":"Hours:\u{2028}Mon-Fri"}}]});
+        let html = generate_code_from_context(&ctx, "html", None).unwrap();
+        assert!(html.contains("Hours:<br>Mon-Fri"), "{html}");
+        let wrap = html.lines().find(|l| l.contains("data-node-id=\"a\"")).unwrap();
+        assert!(wrap.contains("absolute") && !wrap.split('"').nth(1).unwrap().split(' ').any(|c| c == "relative"), "{wrap}");
+        assert!(wrap.contains("mx-auto"), "{wrap}");
+        let btn = html.lines().find(|l| l.contains("data-node-id=\"c\"")).unwrap();
+        assert!(!btn.contains("outline ") || btn.contains("outline-1"), "{btn}");
+    }
+
+    #[test]
+    fn tokens_become_variables_per_mode_and_pages_share_the_css() {
+        let table = TokenTable::from_variables(&json!({
+            "resolvedTokens": {"radius-8": 8, "space-16": 16, "Text/Brand/Primary": "#000000"},
+            "resolvedTokensByMode": {"Mobile": {"radius-8": 6}}
+        }));
+        let card = |radius: f64| json!({"type":"FRAME","name":"Card","id":"1:1","borderRadius":format!("{radius}px"),"radiusToken":"radius-8",
+            "layout":{"display":"flex","flexDirection":"row","gap":"16px","padding":"16px 16px 16px 16px"},"gapToken":"space-16","paddingToken":"space-16",
+            "children":[{"type":"TEXT","id":"1:2","name":"T","fill":"var(--text-brand-primary)","fillToken":"Text/Brand/Primary",
+                "paintData":[{"type":"SOLID","color":"#000000"}],"text":{"content":"Hi","fontFamily":"Inter","fontSize":14,"color":"var(--text-brand-primary)"}}]});
+        let web = generate_html_page(&card(8.0), &Assets::new(), Some(table.clone()), Some(("../tokens.css", "../fonts.css"))).unwrap();
+        let mobile = generate_html_page(&card(6.0), &Assets::new(), Some(table), None).unwrap();
+        assert!(web.html.contains("rounded-[var(--radius-8)]") && web.html.contains("gap-[var(--space-16)]") && web.html.contains("p-[var(--space-16)]"), "{}", web.html);
+        assert!(web.html.contains("text-[color:var(--text-brand-primary)]") && web.html.contains("href=\"../tokens.css\"") && !web.html.contains("<style>\nbody"), "{}", web.html);
+        assert!(mobile.html.contains("rounded-[var(--radius-8--mobile)]") && mobile.html.contains("--radius-8--mobile:6px;") && mobile.html.contains("--radius-8:8px;"), "{}", mobile.html);
+        assert!(web.fonts.contains_key("ff-inter") && !web.vars.contains_key("--radius-8--mobile"));
+        // No table (variables unreadable): the literal values stay.
+        assert!(generate_html_document(&card(6.0), &Assets::new()).unwrap().contains("rounded-md"));
+    }
+
+    #[test]
+    fn vectors_and_image_fills_become_assets_and_are_inlined() {
+        let ctx = json!({"id":"root","type":"FRAME","name":"R","layout":{"display":"flex","flexDirection":"row"},"children":[
+            {"id":"icon","type":"INSTANCE","name":"Search","size":{"width":20,"height":20},"children":[{"id":"v","type":"VECTOR"}]},
+            {"id":"dot","type":"FRAME","name":"Dot","children":[{"id":"e","type":"ELLIPSE"}]},
+            {"id":"qr","type":"RECTANGLE","name":"QR","size":{"width":56,"height":56},"paintData":[{"type":"IMAGE","imageHash":"h"}]},
+            {"id":"t","type":"TEXT","name":"T","text":{"content":"x"}}]});
+        assert_eq!(asset_targets(&ctx), vec![("icon".to_string(), true), ("qr".to_string(), false)]);
+        let mut assets = Assets::new();
+        assets.insert("icon".into(), Asset::Svg("<svg id=\"s\"></svg>".into()));
+        assets.insert("qr".into(), Asset::Image("data:image/png;base64,AAAA".into()));
+        let html = generate_html_document(&ctx, &assets).unwrap();
+        assert!(html.contains("<svg id=\"s\"></svg></div>") && html.contains("background-image:url(data:image/png;base64,AAAA)"), "{html}");
     }
 
     /// Real `get_design_context` output captured from the plugin.
@@ -1347,23 +943,8 @@ mod tests {
         assert!(code.contains(">Home<") && code.contains(">Checkout<"), "{code}");
         assert!(code.contains("flex flex-col") && code.contains("pt-10") && code.contains("pb-20"), "{code}");
         assert!(code.contains("text-[color:var(--text-neutral-secondary)]"), "{code}");
-        let rn = generate_code_from_context(&raw, "react-native", None).unwrap();
-        assert!(rn.contains("fontSize: 12") && rn.contains("Home"), "{rn}");
-    }
-
-    #[test]
-    fn react_native_and_swiftui_emit_styles() {
-        let ctx = json!({"name":"Card","type":"FRAME","layout":{"display":"flex","flexDirection":"row","gap":"8px","padding":"16px 16px 16px 16px","alignItems":"center"},
-            "paintData":[{"type":"SOLID","color":"#ffffff"}], "borderRadius":"12px", "sizing":{"horizontal":"FIXED","vertical":"HUG"}, "size":{"width":320,"height":64},
-            "children":[{"type":"TEXT","name":"T","text":{"content":"Hi","fontSize":16,"fontWeight":"Bold","color":"#111111"}}]});
-        let rn = generate_code_from_context(&ctx, "react-native", None).unwrap();
-        for s in ["flexDirection: 'row'", "gap: 8", "paddingTop: 16", "width: 320", "backgroundColor: '#ffffff'", "borderRadius: 12", "fontWeight: '700'", "color: '#111111'"] {
-            assert!(rn.contains(s), "{s} missing in {rn}");
-        }
-        let swift = generate_code_from_context(&ctx, "swiftui", None).unwrap();
-        for s in ["HStack(alignment: .center, spacing: 8)", ".frame(width: 320)", ".clipShape(RoundedRectangle(cornerRadius: 12))", "weight: .bold"] {
-            assert!(swift.contains(s), "{s} missing in {swift}");
-        }
+        let html = generate_code_from_context(&raw, "html", None).unwrap();
+        assert!(html.contains(">Home<") && !html.contains("var(--"), "{html}");
     }
 
     #[test]

@@ -139,7 +139,7 @@ Other operations. Nodes: get_selection, read_nodes (flat raw records; fields, ex
         },
         ToolDefinition {
             name: "figma_to_code".to_string(),
-            description: "Compile a Figma node (Frame, Component, Section or selection) into component code. Formats: 'react-tailwind' (default), 'react-shadcn' (Shadcn/UI + Radix), 'react-native', 'vue-tailwind' (Vue 3 SFC), 'html' (HTML + Tailwind), 'swiftui', 'clean-spec' (token-pruned AST for prompt context). outputPath writes straight into the codebase (e.g. 'src/components/UserProfileCard.tsx'); the result carries the same grounding pack with the MUST-CHECK instruction (resolve every icon, shadow and font weight). Numeric values (radius, spacing) are those of the node's own variable mode (radius-8 is 6 on a Mobile frame) and colours may come out as CSS variables of the default theme, so generate web and mobile frames separately and do not merge them by token name. target='tokens' exports variables/styles as css (one :root block plus a [data-theme=<mode>] block per extra mode such as Mobile or Dark), tailwind, typescript, w3c or json (format). target='project' scaffolds a design system: globals.css, tailwind.config.ts and one component per local component; React component sets get variant props (skips existing files unless overwrite). Always check the output with figma_verify_ui.".to_string(),
+            description: "Convert a Figma node (frame, component, section or selection) into ONE self-contained HTML page (Tailwind via CDN), faithful to the design. HTML is the only supported output. Icons, logos and other vector artwork are embedded as their real exported SVG and image fills as embedded PNG (never coloured boxes); assets that cannot be exported are listed in a comment at the top of the file, never faked. Colours, radii, gaps and padding bound to a design token are written as var(--token): a value that differs in the node's own variable mode points at a mode variable (radius-8 is 8 on Website, var(--radius-8--mobile)=6 on Mobile), so every page is exact and a token changes in one place. Without sharedDir the page is self-contained; with sharedDir (+ absolute outputPath) tokens.css, fonts.css and assets/ are written once in that folder, merged across calls, and every page only links them: convert many frames into one folder and change a font or token by editing one file. Every layer has data-node-id for figma_verify_ui; font families get fallback stacks. outputPath saves the file (open it in a browser to compare with figma_read screenshot). Exports assets, so it runs exclusively on the tab. Also: target='tokens' exports variables/styles as css (one :root block plus a [data-theme=<mode>] block per extra mode such as Mobile), tailwind, typescript, w3c or json (format); target='project' scaffolds a design system (globals.css, tailwind.config.ts, one component per local component; React or HTML). Check the result with figma_verify_ui.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -153,17 +153,18 @@ Other operations. Nodes: get_selection, read_nodes (flat raw records; fields, ex
                     },
                     "framework": {
                         "type": "string",
-                        "enum": ["react-tailwind", "react-shadcn", "react-native", "vue-tailwind", "html", "swiftui", "clean-spec"],
-                        "description": "Target framework: 'react-tailwind' (default), 'react-shadcn' (Shadcn/UI), 'react-native', 'vue-tailwind', 'html', 'swiftui', or 'clean-spec'. target=project supports react-tailwind, react-shadcn, vue-tailwind and html."
+                        "enum": ["html", "react-tailwind"],
+                        "description": "Output of a component conversion: 'html' only (default). 'react-tailwind' is accepted only by target=project."
                     },
                     "componentName": {
                         "type": "string",
-                        "description": "Custom component name (e.g. 'Navbar', 'ProfileCard'). Inferred from node name if omitted."
+                        "description": "target=project only: component name. Ignored for HTML."
                     },
                     "outputPath": {
                         "type": "string",
-                        "description": "Optional file path to save the generated component file directly into your codebase (e.g. 'src/components/Navbar.tsx'). Absolute path."
+                        "description": "Optional absolute file path to save the HTML page (e.g. '/abs/path/success.html')."
                     },
+                    "sharedDir": {"type": "string", "description": "Absolute folder for the shared tokens.css, fonts.css and assets/ (SVG/PNG files, deduplicated by content). Needs an absolute outputPath; pages link them by relative path. Re-running adds to the files."},
                     "target": {"type": "string", "enum": ["component", "tokens", "project"], "description": "component (default): one node to code. tokens: design tokens file. project: scaffold design system."},
                     "format": {"type": "string", "enum": ["css", "tailwind", "typescript", "w3c", "json"], "description": "target=tokens: output format (default css)."},
                     "collection": {"type": "string", "description": "target=tokens: filter by variable collection name."},

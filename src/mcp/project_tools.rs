@@ -569,10 +569,9 @@ pub(super) async fn figma_scaffold_project(bridge: BridgeHandle, args: Value) ->
     }
     let framework = args["framework"].as_str().unwrap_or("react-tailwind");
     let ext = match framework {
-        "react-tailwind" | "react-shadcn" => "tsx",
-        "vue-tailwind" => "vue",
+        "react-tailwind" => "tsx",
         "html" => "html",
-        _ => return ToolResult::error(format!("Unsupported framework '{framework}'. Available: react-tailwind, react-shadcn, vue-tailwind, html")),
+        _ => return ToolResult::error(format!("Unsupported framework '{framework}'. Available: react-tailwind, html")),
     };
     let project = std::path::Path::new(args["projectDir"].as_str().unwrap_or("."));
     let at = |key: &str, default: &str| project.join(args[key].as_str().unwrap_or(default));

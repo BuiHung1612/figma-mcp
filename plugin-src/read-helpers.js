@@ -371,20 +371,26 @@ function cleanComponentProperties(node) {
   var out = { variant: null, props: null };
   if (!node) return out;
 
+  // Figma throws "Component set for node has existing errors" for a component set with duplicate
+  // variants; one broken set must not fail the read of every frame that uses it.
+  var nativeVariants = null, nativeProps = null;
+  try { nativeVariants = node.variantProperties; } catch (e) {}
+  try { nativeProps = node.componentProperties; } catch (e) {}
+
   // 1. Native variantProperties on instance
-  if (node.variantProperties && typeof node.variantProperties === "object") {
-    var varKeys = Object.keys(node.variantProperties);
+  if (nativeVariants && typeof nativeVariants === "object") {
+    var varKeys = Object.keys(nativeVariants);
     if (varKeys.length > 0) {
       out.variant = {};
       for (var vk = 0; vk < varKeys.length; vk++) {
-        out.variant[varKeys[vk]] = node.variantProperties[varKeys[vk]];
+        out.variant[varKeys[vk]] = nativeVariants[varKeys[vk]];
       }
     }
   }
 
   // 2. Component Properties parsing (strip #ID suffix and separate variants vs normal props)
-  if (node.componentProperties && typeof node.componentProperties === "object") {
-    var rawProps = node.componentProperties;
+  if (nativeProps && typeof nativeProps === "object") {
+    var rawProps = nativeProps;
     var propKeys = Object.keys(rawProps);
     if (propKeys.length > 0) {
       var cleanProps = {};
