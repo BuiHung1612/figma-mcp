@@ -1374,17 +1374,21 @@ async function buildVariableResolverMapAsync(forceRefresh) {
 
 // Fetch variables missing from map.raw (library variables) and every alias
 // target they reference, so resolveBoundVariable can run synchronously.
-async function ensureVariablesAsync(map, ids) {
-  if (!map || !figma.variables || typeof figma.variables.getVariableByIdAsync !== "function") return;
-  var queue = ids.slice(), guard = 0;
-  while (queue.length && guard++ < 2000) {
-    var id = queue.pop();
+// deadline (epoch ms, optional): stop fetching once it passes; returns false when ids were left unfetched.
+// Lookups run 16 at a time, so one that never settles (a library the file cannot reach) does not
+// hold up the variables behind it.
+async function ensureVariablesAsync(map, ids, deadline) {
+  if (!map || !figma.variables || typeof figma.variables.getVariableByIdAsync !== "function") return true;
+  var queue = ids.slice(), fetched = 0;
+  async function load(id) {
     var v = map.raw[id];
     if (!v) {
-      if (map.raw.hasOwnProperty(id)) continue;
+      if (map.raw.hasOwnProperty(id)) return;
+      // Marked as attempted before the lookup, so a stuck one is not retried by every later page.
+      map.raw[id] = null;
       try { v = await getVariableSafeAsync(id); } catch(e) { v = null; }
       map.raw[id] = v || null;
-      if (!v) continue;
+      if (!v) return;
       var colId = v.variableCollectionId;
       if (colId && map.defaultModes[colId] === undefined) {
         map.defaultModes[colId] = null;
@@ -1403,6 +1407,13 @@ async function ensureVariablesAsync(map, ids) {
       if (val && typeof val === "object" && val.type === "VARIABLE_ALIAS" && val.id && !map.raw.hasOwnProperty(val.id)) queue.push(val.id);
     }
   }
+  while (queue.length && fetched < 2000) {
+    if (deadline && Date.now() > deadline) return false;
+    var batch = queue.splice(0, 16);
+    fetched += batch.length;
+    await Promise.all(batch.map(load));
+  }
+  return !queue.length;
 }
 
 // Value of a variable in the consumer's active mode for its collection.
@@ -1466,16 +1477,22 @@ function resolveBoundVariable(map, varId, modes, noDefault) {
 // Outline path: read_nodes copies raw boundVariables ({type,id}). Replace each binding whose
 // resolved mode is not the collection default with a copy that carries name, value, mode and
 // defaultValue, so the outline can print its "# MODES" line. records: [{ info, modes }].
-async function enrichBoundVariableModes(records) {
-  if (!records.length) return;
-  var map = await buildVariableResolverMapAsync();
+// opts.map reuses the resolver map across the pages of one read; opts.budgetMs (default 3000)
+// caps the time spent fetching library variables. Returns { map, unresolved }: unresolved is true
+// when the budget ran out or a lookup failed, so a missing "mode" means "unknown", not "default".
+async function enrichBoundVariableModes(records, opts) {
+  var o = opts || {};
+  if (!records.length) return { map: o.map || null, unresolved: false };
+  var budgetMs = o.budgetMs || 3000, deadline = Date.now() + budgetMs;
+  var map = o.map || await settleWithin(buildVariableResolverMapAsync(), budgetMs, null);
+  if (!map) return { map: null, unresolved: true };
   var ids = {};
   records.forEach(function(r) {
     Object.keys(r.info.boundVariables).forEach(function(k) {
       [].concat(r.info.boundVariables[k]).forEach(function(b) { if (b && b.id) ids[b.id] = true; });
     });
   });
-  await ensureVariablesAsync(map, Object.keys(ids));
+  var unresolved = !(await settleWithin(ensureVariablesAsync(map, Object.keys(ids), deadline), budgetMs, false));
   records.forEach(function(r) {
     var enriched = {};
     Object.keys(r.info.boundVariables).forEach(function(k) {
@@ -1483,6 +1500,7 @@ async function enrichBoundVariableModes(records) {
       var list = [].concat(binding).map(function(b) {
         if (!b || !b.id) return b;
         var res = resolveBoundVariable(map, b.id, r.modes);
+        if (!res || res.pending) unresolved = true;
         if (!res || !res.mode) return b;
         var entry = { type: b.type, id: b.id, name: res.name, mode: res.mode };
         if (res.value !== undefined) entry.value = res.value;
@@ -1493,6 +1511,7 @@ async function enrichBoundVariableModes(records) {
     });
     r.info.boundVariables = enriched;
   });
+  return { map: map, unresolved: unresolved };
 }
 
 function nodeVariableModes(node) {
@@ -7129,6 +7148,8 @@ handlers.batch = async function(params) {
 var nodeRevision = 0;
 var nodeReadCursors = new Map();
 var nodeReadSequence = 0;
+// Time one read_nodes page may spend resolving library variable modes (a stuck lookup costs 2s).
+var NODE_VARIABLE_BUDGET_MS = 3000;
 var NODE_FIELDS = ["geometry", "content", "text", "style", "layout", "tokens", "component"];
 
 function copyNodeFields(node, target, keys) {
@@ -7294,7 +7315,15 @@ handlers.read_nodes = async function(params) {
   while (state.stack.length && state.stack[state.stack.length - 1].next >= state.stack[state.stack.length - 1].children.length) state.stack.pop();
   var componentResolution = instances.length ? await resolveInstanceComponents(instances) : null;
   if (state.pageId !== figma.currentPage.id || state.revision !== nodeRevision) throw new Error("Document changed during read; retry read_nodes");
-  if (boundRecords.length) { try { await enrichBoundVariableModes(boundRecords); } catch (e) {} }
+  // Variables resolve once per read (the map rides the cursor state), at most 3s per page; a
+  // read that could not resolve every mode says so instead of silently showing default modes.
+  if (boundRecords.length) {
+    try {
+      var enriched = await enrichBoundVariableModes(boundRecords, { map: state.variableMap, budgetMs: NODE_VARIABLE_BUDGET_MS });
+      if (enriched.map) state.variableMap = enriched.map;
+      if (enriched.unresolved) state.modesUnresolved = true;
+    } catch (e) { state.modesUnresolved = true; }
+  }
   var names = state.options.names ? await resolveReferenceNames(nodes) : undefined;
   var nextCursor = null;
   if (state.stack.length && state.visited < 50000) {
@@ -7306,7 +7335,8 @@ handlers.read_nodes = async function(params) {
   return { schemaVersion: 4, pageId: state.pageId, revision: state.revision, scope: state.options,
     nodes: nodes, nextCursor: nextCursor, complete: !state.stack.length, totalRead: state.visited,
     byteLimitReached: byteLimitReached, oversizedNode: maxBytes !== undefined && bytes > maxBytes,
-    budgetReached: state.stack.length > 0 && state.visited >= 50000, componentResolution: componentResolution, names: names };
+    budgetReached: state.stack.length > 0 && state.visited >= 50000, componentResolution: componentResolution, names: names,
+    modesUnresolved: state.modesUnresolved || undefined };
 };
 
 

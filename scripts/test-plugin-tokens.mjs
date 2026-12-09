@@ -1003,6 +1003,37 @@ test('a re-sent op is dropped while it runs and replayed by the runtime once ans
   assert.deepEqual(posted.at(-1), 'a', 'after the reply, a re-send reaches the runtime reply cache');
 });
 
+test('read_nodes resolves variable modes once per read, within a time budget, and says when it could not', async () => {
+  const col = { id: 'c', name: 'Radius', defaultModeId: 'm1', modes: [{ modeId: 'm1', name: 'Website' }, { modeId: 'm2', name: 'Mobile' }] };
+  const lib1 = { id: 'lib1', name: 'radius-8', resolvedType: 'FLOAT', variableCollectionId: 'c', valuesByMode: { m1: 8, m2: 6 } };
+  let lookups = 0, locals = 0;
+  const page = { id: '0:1', type: 'PAGE', name: 'P', children: [] };
+  const node = (id, variable) => ({ id, name: id, type: 'RECTANGLE', visible: true, width: 1, height: 1, parent: page,
+    boundVariables: { cornerRadius: { type: 'VARIABLE_ALIAS', id: variable } }, resolvedVariableModes: { c: 'm2' } });
+  const nodes = [node('n1', 'lib1'), node('n2', 'lib2'), node('n3', 'lib1'), node('n4', 'lib2')];
+  page.children = nodes;
+  const r = runtime({ root: { id: '0:0' }, currentPage: page, getNodeByIdAsync: async id => nodes.find(n => n.id === id) || null,
+    variables: { getLocalVariablesAsync: async () => { locals++; return []; }, getLocalVariableCollectionsAsync: async () => [],
+      getVariableByIdAsync: id => { lookups++; return id === 'lib1' ? Promise.resolve(lib1) : new Promise(() => {}); },
+      getVariableCollectionByIdAsync: async () => col } });
+  vm.runInContext('NODE_VARIABLE_BUDGET_MS = 150', r);
+  const started = Date.now();
+  const first = plain(await r.handlers.read_nodes({ fields: ['tokens'], limit: 2 }));
+  assert.ok(Date.now() - started < 1500, 'a stuck library variable must not stall the page for seconds');
+  assert.equal(first.modesUnresolved, true);
+  assert.deepEqual(first.nodes[0].boundVariables.cornerRadius, { type: 'VARIABLE_ALIAS', id: 'lib1', name: 'radius-8', mode: 'Mobile', value: 6, defaultValue: 8 });
+  const second = plain(await r.handlers.read_nodes({ cursor: first.nextCursor, limit: 2 }));
+  assert.equal(second.modesUnresolved, true, 'the flag stays on for the rest of the read');
+  assert.equal(second.nodes[0].boundVariables.cornerRadius.mode, 'Mobile');
+  assert.equal(locals, 1, 'the resolver map is built once per read, not per page');
+  assert.equal(lookups, 2, 'each library variable is looked up once per runtime, stuck ones included');
+  // Everything resolvable: no flag.
+  const clean = runtime({ root: { id: '0:0' }, currentPage: page, getNodeByIdAsync: async () => null,
+    variables: { getLocalVariablesAsync: async () => [lib1], getLocalVariableCollectionsAsync: async () => [col] } });
+  page.children = [nodes[0]];
+  assert.equal(plain(await clean.handlers.read_nodes({ fields: ['tokens'] })).modesUnresolved, undefined);
+});
+
 test('token names match the fixture shared with the Rust exporter, including marks and uncased scripts', () => {
   const r = runtime();
   const fixture = JSON.parse(readFileSync('tests/fixtures/token-names.json', 'utf8'));

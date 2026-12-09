@@ -3,6 +3,8 @@
 var nodeRevision = 0;
 var nodeReadCursors = new Map();
 var nodeReadSequence = 0;
+// Time one read_nodes page may spend resolving library variable modes (a stuck lookup costs 2s).
+var NODE_VARIABLE_BUDGET_MS = 3000;
 var NODE_FIELDS = ["geometry", "content", "text", "style", "layout", "tokens", "component"];
 
 function copyNodeFields(node, target, keys) {
@@ -168,7 +170,15 @@ handlers.read_nodes = async function(params) {
   while (state.stack.length && state.stack[state.stack.length - 1].next >= state.stack[state.stack.length - 1].children.length) state.stack.pop();
   var componentResolution = instances.length ? await resolveInstanceComponents(instances) : null;
   if (state.pageId !== figma.currentPage.id || state.revision !== nodeRevision) throw new Error("Document changed during read; retry read_nodes");
-  if (boundRecords.length) { try { await enrichBoundVariableModes(boundRecords); } catch (e) {} }
+  // Variables resolve once per read (the map rides the cursor state), at most 3s per page; a
+  // read that could not resolve every mode says so instead of silently showing default modes.
+  if (boundRecords.length) {
+    try {
+      var enriched = await enrichBoundVariableModes(boundRecords, { map: state.variableMap, budgetMs: NODE_VARIABLE_BUDGET_MS });
+      if (enriched.map) state.variableMap = enriched.map;
+      if (enriched.unresolved) state.modesUnresolved = true;
+    } catch (e) { state.modesUnresolved = true; }
+  }
   var names = state.options.names ? await resolveReferenceNames(nodes) : undefined;
   var nextCursor = null;
   if (state.stack.length && state.visited < 50000) {
@@ -180,5 +190,6 @@ handlers.read_nodes = async function(params) {
   return { schemaVersion: 4, pageId: state.pageId, revision: state.revision, scope: state.options,
     nodes: nodes, nextCursor: nextCursor, complete: !state.stack.length, totalRead: state.visited,
     byteLimitReached: byteLimitReached, oversizedNode: maxBytes !== undefined && bytes > maxBytes,
-    budgetReached: state.stack.length > 0 && state.visited >= 50000, componentResolution: componentResolution, names: names };
+    budgetReached: state.stack.length > 0 && state.visited >= 50000, componentResolution: componentResolution, names: names,
+    modesUnresolved: state.modesUnresolved || undefined };
 };
