@@ -296,6 +296,9 @@ impl FigmaIndex {
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
         self.tokens_dirty = true;
+        // Once sections exist the flag alone cannot be cleared by anything: every section is queued
+        // for a fresh scan instead, and the flag drops when they are all clean again.
+        if self.seeded { for s in &mut self.sections { s.dirty = true; if s.scanning { s.dirty_during_scan = true; } } }
     }
 
     pub fn from_raw(
@@ -584,6 +587,7 @@ impl FigmaIndex {
         self.stats.sections_dirty = self.sections.iter().filter(|s| s.dirty).count();
         self.stats.sections_stale = self.sections.iter().filter(|s| s.stale).count();
         if self.seeded {
+            if self.dirty && !self.sections.is_empty() && self.sections.iter().all(Section::is_clean) { self.dirty = false; }
             self.stats.complete = self.sections.iter().all(Section::is_clean) && self.stats.components_indexed && !self.stats.nodes_truncated;
         }
     }
@@ -1424,6 +1428,21 @@ mod section_tests {
         assert_eq!(idx.search_nodes("heading", None, 5).len(), 1, "component names are searchable");
         assert_eq!(idx.search_nodes("#112233", None, 5).len(), 1);
         assert_eq!(idx.nodes["a"].to_css_spec()["typography"]["fontFamily"], "Inter");
+    }
+
+    #[test]
+    fn a_gap_dirties_every_section_and_the_flag_clears_once_they_are_rescanned() {
+        let mut idx = seeded();
+        scan(&mut idx, "s1", 1, &hero());
+        scan(&mut idx, "s2", 1, &footer());
+        assert!(idx.coverage(None).complete);
+        idx.mark_dirty();
+        assert!(!idx.coverage(None).complete, "a patch gap may have lost changes anywhere");
+        scan(&mut idx, "s1", 2, &hero());
+        assert!(!idx.coverage(None).complete, "one of two sections rescanned is not enough");
+        scan(&mut idx, "s2", 2, &footer());
+        assert!(idx.coverage(None).complete, "every section rescanned: the page is whole again");
+        assert!(!idx.dirty);
     }
 
     #[test]
