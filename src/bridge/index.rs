@@ -1532,6 +1532,10 @@ mod section_tests {
         assert_eq!(back.sections.iter().filter(|s| s.stale).count(), 1, "the returning page is stale until rescanned");
         session.mark_indexes_stale();
         assert_eq!(session.index.as_ref().unwrap().revision, 0);
+        session.adopt_document_id(Some("doc-1"));
+        assert!(session.index.is_some(), "the first document id keeps what was indexed");
+        session.adopt_document_id(Some("doc-2"));
+        assert!(session.index.is_none() && session.other_pages.is_empty(), "a different document starts a fresh index");
     }
 
     /// Prints ingest speed and size per node: `cargo test --release ingest_cost -- --ignored --nocapture`.

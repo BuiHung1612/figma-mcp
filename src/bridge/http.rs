@@ -466,7 +466,7 @@ async fn handle_socket(
                         if val["type"] == "runtime-capabilities" {
                             let mut inner = state_clone.inner.lock().await;
                             if let Some(s) = inner.sessions.get_mut(&sid_clone) {
-                                s.document_id = val["documentId"].as_str().map(str::to_owned).or(s.document_id.clone());
+                                s.adopt_document_id(val["documentId"].as_str());
                                 s.runtime_version = val["runtimeVersion"].as_str().map(str::to_owned);
                                 s.protocol_version = val["protocolVersion"].as_u64();
                                 s.mark_indexes_stale();

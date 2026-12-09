@@ -193,6 +193,20 @@ impl Session {
         self.index.is_some()
     }
 
+    /// A tab that now shows a different document (a Draft duplicated again) must not serve the
+    /// old document's index.
+    pub fn adopt_document_id(&mut self, id: Option<&str>) {
+        let Some(id) = id else { return };
+        if self.document_id.as_deref().is_some_and(|old| old != id) {
+            self.index = None;
+            self.other_pages.clear();
+            self.pending_index = None;
+            self.section_scan = None;
+            self.invalidate_reads();
+        }
+        self.document_id = Some(id.to_string());
+    }
+
     /// The plugin runtime (re)connected: its revision counter restarted, so every index is
     /// stale. They keep serving, flagged, until background scans refresh them.
     pub fn mark_indexes_stale(&mut self) {

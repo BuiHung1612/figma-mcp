@@ -1030,8 +1030,11 @@ impl BridgeState {
         if resync && !session.resync_requested {
             session.invalidate_reads();
             if let Some(idx) = &mut session.index { idx.mark_dirty(); }
+            // Sections still dirty or stale go first in the plugin's background queue.
+            let needy: Vec<&str> = session.index.as_ref().map(|idx| idx.sections.iter()
+                .filter(|s| s.dirty || s.stale).map(|s| s.id.as_str()).collect()).unwrap_or_default();
             if let Some(tx) = &session.ws_tx {
-                let _ = tx.send(Message::Text(json!({"type":"index-resync"}).to_string()));
+                let _ = tx.send(Message::Text(json!({"type":"index-resync","sections":needy}).to_string()));
                 session.resync_requested = true;
             }
         }
