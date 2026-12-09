@@ -35,7 +35,7 @@ fn without(value: impl serde::Serialize, keys: &[&str]) -> Value {
 fn fan_out(args: &Value) -> Option<Value> {
     let op = args["operation"].as_str().filter(|o| !matches!(*o, "batch" | "inspect_node"))?;
     let (key, single, list) = if let Some(l) = args["nodeIds"].as_array() { ("nodeIds", "nodeId", l) }
-        else if let Some(l) = args["queries"].as_array() { ("queries", "query", l) } else { return None };
+        else { ("queries", "query", args["queries"].as_array()?) };
     let operations: Vec<Value> = list.iter().map(|target| {
         let mut item = args.clone();
         item.as_object_mut().map(|o| o.remove(key));
