@@ -8,6 +8,7 @@
 - The component catalogue is collected one page at a time in the background (progress per page) instead of one 40 s stall, and is refreshed when a component is created, renamed or deleted.
 
 ### Changed
+- **The background index is opt-in.** The plugin no longer scans sections on startup, reconnect, selection or edits: designers hand over a fresh Draft each time, so a pre-built index is rarely reused and costs minutes of plugin time. Searches go to the plugin live (about half a second on average). `figma_read refresh` (or the plugin's manual re-index) turns the section scanner on for the session. Also: the index-level `dirty` flag now clears once every section is clean, a patch gap dirties all sections, and indexed search no longer allocates per node.
 - **`figma_to_code` is HTML-only** and now writes a complete page: real exported SVG/PNG assets, literal font fallbacks, `<br>` for Figma line breaks, centred max-width layers, 1px outlines, no `absolute`/`relative` clash.
 - **Tokens become CSS variables.** Colours, uniform radii, gaps and uniform padding bound to a token are `var(--token)`; a value that differs in the node's own variable mode points at a mode variable (`--radius-8--mobile`). Without a token table or a matching mode the literal stays.
 - **Breaking:** `figma_to_code` no longer emits `react-shadcn`, `vue-tailwind`, `react-native`, `swiftui` or `clean-spec`; use `react-tailwind` or `html`. `target: "project"` supports those two as well.

@@ -7497,6 +7497,7 @@ var indexSched = {
   sections: new Map(),   // id -> {id, name, type, state, touched, retries, notBefore, nodes}
   queue: [],             // section ids, next first
   loopRunning: false,
+  auto: false,           // background scanning is opt-in (refresh); a Draft is new each time, so an index is rarely reused
   busy: 0,               // user/MCP requests queued or running (index_* operations excluded)
   lastChange: 0,
   seq: 0,
@@ -7525,7 +7526,7 @@ function indexProgress(sectionId) {
 function indexSyncSections() {
   var page = figma.currentPage, sched = indexSched;
   if (sched.pageId !== page.id) {
-    sched.pageId = page.id; sched.sections.clear(); sched.queue = []; sched.componentsWanted = true;
+    sched.pageId = page.id; sched.sections.clear(); sched.queue = []; sched.componentsWanted = sched.auto;
   }
   var present = {};
   (page.children || []).forEach(function(child) {
@@ -7533,7 +7534,7 @@ function indexSyncSections() {
     var rec = sched.sections.get(child.id);
     if (rec) { rec.name = child.name; rec.type = child.type; return; }
     sched.sections.set(child.id, { id: child.id, name: child.name, type: child.type, state: "queued", touched: false, retries: 0, notBefore: 0, nodes: 0 });
-    sched.queue.push(child.id);
+    if (sched.auto) sched.queue.push(child.id);
   });
   sched.sections.forEach(function(rec, id) { if (!present[id]) sched.sections.delete(id); });
   sched.queue = sched.queue.filter(function(id) { return sched.sections.has(id); });
@@ -7579,7 +7580,7 @@ function indexNoteChange(topId, needsRescan) {
   indexSched.lastChange = Date.now();
   if (!rec) return;
   if (rec.state === "scanning") rec.touched = true;
-  else if (needsRescan) indexQueueSection(topId, { afterQuiet: true });
+  else if (needsRescan && indexSched.auto) indexQueueSection(topId, { afterQuiet: true });
 }
 
 async function indexWaitIfBusy() {
@@ -7762,6 +7763,7 @@ async function indexScanComponents() {
 handlers.index_refresh = async function(params) {
   var p = params || {};
   indexSyncSections();
+  indexSched.auto = true;
   if (p.id) {
     var node = await figma.getNodeByIdAsync(p.id);
     var section = node && !node.removed ? indexSectionOf(node) : null;
@@ -7908,6 +7910,7 @@ function onSelectionChange() {
           if (scanKey === lastSelectionScanKey) return;
           lastSelectionScanKey = scanKey;
           // The section holding the selection is scanned next; before sections exist, scan the node itself.
+          if (!indexSched.auto) return;
           var selectedSection = indexSched.sections.size ? indexSectionOf(figma.currentPage.selection[0]) : null;
           if (selectedSection && indexSched.sections.has(selectedSection.id)) {
             if (indexSched.sections.get(selectedSection.id).state !== "done") indexQueueSection(selectedSection.id, { front: true });
@@ -8034,7 +8037,7 @@ function onDocChange(event) {
         if (top) indexNoteChange(top.id, true);
       });
       if (topLevelChangedPending) { topLevelChangedPending = false; indexSyncSections(); }
-      if (componentsChangedPending) { componentsChangedPending = false; indexSched.componentsWanted = true; indexKick(); }
+      if (componentsChangedPending) { componentsChangedPending = false; if (indexSched.auto) { indexSched.componentsWanted = true; indexKick(); } }
     } catch (error) {
       figma.ui.postMessage({ type: "nodes-invalidated", pageId: page.id, revision: nodeRevision, ids: [], reset: true });
     }
@@ -8169,7 +8172,7 @@ async function handlePluginRequest(request) {
   if (request.type === "runtime-ready") {
     figma.ui.postMessage(sessionInfo());
     // A new bridge session: the server marked every section stale, so all are scanned again.
-    publishIndex(true).then(function() { indexQueueAll(); }).catch(function() {});
+    publishIndex(true).catch(function() {});
     return;
   }
 
@@ -8267,14 +8270,14 @@ async function handlePluginRequest(request) {
     try {
       await publishIndex(true);
       // The server may name sections it holds as dirty or stale; they go to the front of the queue.
-      (request.sections || []).forEach(function(sectionId) { indexQueueSection(sectionId, { front: true }); });
+      if (indexSched.auto) (request.sections || []).forEach(function(sectionId) { indexQueueSection(sectionId, { front: true }); });
     } catch (error) { figma.ui.postMessage({ type: "index-error", error: error.message }); }
     return;
   }
 
   // Handle manual reindex request from UI
   if (request.type === "manual-reindex") {
-    try { await publishIndex(false); indexQueueAll(); } catch(error) { figma.ui.postMessage({ type: "index-error", error: error.message }); }
+    try { indexSched.auto = true; await publishIndex(false); indexQueueAll(); } catch(error) { figma.ui.postMessage({ type: "index-error", error: error.message }); }
     return;
   }
 

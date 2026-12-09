@@ -129,3 +129,12 @@ test('the component catalogue is collected one page at a time and posted once, m
   const steps = p.posted.filter(m => m.type === 'index-progress' && m.stage === 'components').map(m => m.label);
   assert.equal(steps.join('|'), 'Components: page 1/3|Components: page 2/3|Components: page 3/3');
 });
+
+test('nothing is scanned in the background until refresh asks for it', async () => {
+  const p = loadPlugin({ page: makePage(3, 4) });
+  await new Promise(r => setTimeout(r, 300));
+  assert.equal(updates(p).length, 0, 'no section scan without a refresh');
+  assert.equal(p.posted.filter(m => m.type === 'index-chunk' && m.sectionId).length, 0);
+  await p.handlers.index_refresh({});
+  await until(() => updates(p).length === 3);
+});
