@@ -1024,13 +1024,19 @@
     }
 
     function handleIndexMessage(msg) {
-      if (["index-start", "index-progress", "index-chunk", "index-update", "index-error", "index-abort"].indexOf(msg.type) < 0) return false;
+      if (["index-start", "index-progress", "index-chunk", "index-update", "index-error", "index-abort", "index-components"].indexOf(msg.type) < 0) return false;
       if (!msg.silent && (msg.type === "index-start" || (msg.type === "index-progress" && msg.stage === "starting"))) {
         clearTimeout(indexAckTimer);
         activeIndexScan = { scanId: msg.scanId, pageId: msg.pageId };
         setIndexStatus("Reading layers…", true);
       }
       var current = !msg.silent && activeIndexScan && msg.scanId === activeIndexScan.scanId && msg.pageId === activeIndexScan.pageId;
+      if (msg.type === "index-progress" && (msg.stage === "sections" || msg.stage === "components") && !activeIndexScan) {
+        // Background section scan: progress only, the Sync button stays usable.
+        setIndexStatus(msg.label || "Indexing…", false);
+        if (msg.stage === "sections" && msg.done >= msg.total) indexHideTimer = setTimeout(function() { indexProgressWrap.classList.remove("active"); }, 2500);
+        return true;
+      }
       if (msg.type === "index-progress") {
         if (current && msg.stage !== "done") setIndexStatus(msg.label || "Reading layers…", true);
         return true;
@@ -1604,7 +1610,7 @@
             return;
           }
           if (req && req.type === "index-resync") {
-            dispatchToMain({ type: "index-resync" });
+            dispatchToMain({ type: "index-resync", sections: req.sections });
             return;
           }
           if (req && req.type === "server-hello") {

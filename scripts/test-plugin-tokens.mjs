@@ -535,7 +535,7 @@ test('startup subscribes to active-page changes without loading the whole file',
   r.__html__ = '<html>thin loader</html>';
   let reopenedUi = 0;
   r.figma.showUI = () => { reopenedUi++; };
-  vm.runInContext(readFileSync('plugin-src/main.js', 'utf8'), r);
+  vm.runInContext(readFileSync('plugin-src/index-scheduler.js', 'utf8') + readFileSync('plugin-src/main.js', 'utf8'), r);
   assert.equal(reopenedUi, 0, 'dynamic runtime must not replace the loader iframe');
   assert.ok(pageListener);
   assert.ok(events.has('stylechange'));
@@ -627,7 +627,7 @@ test('plugin tab IDs differ for the same document and request replay does not wr
     });
     r.setTimeout = () => 0; r.clearTimeout = () => {};
     r.validateTaskOperation = async (operation, params) => ({ operation, params });
-    vm.runInContext(readFileSync('plugin-src/main.js', 'utf8'), r);
+    vm.runInContext(readFileSync('plugin-src/index-scheduler.js', 'utf8') + readFileSync('plugin-src/main.js', 'utf8'), r);
     return r;
   }
   const first = boot(), second = boot();
@@ -743,7 +743,7 @@ test('hot reload removes old Figma listeners and timers before installing the ne
     clientStorage: { getAsync: async () => null }, ui: { postMessage: msg => messages.push(msg) },
     on: (event, fn) => { if (!events.has(event)) events.set(event, new Set()); events.get(event).add(fn); },
     off: (event, fn) => events.get(event)?.delete(fn) };
-  const main = readFileSync('plugin-src/main.js', 'utf8');
+  const main = readFileSync('plugin-src/index-scheduler.js', 'utf8') + readFileSync('plugin-src/main.js', 'utf8');
   const runtimes = [];
   for (let i = 0; i < 3; i++) {
     const r = runtime(figma);

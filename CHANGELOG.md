@@ -5,10 +5,15 @@
 ### Added
 - **`sharedDir`** (with an absolute `outputPath`): `tokens.css`, `fonts.css` and `assets/` (SVG/PNG, deduplicated by content) are written once and merged across calls; pages only link them, so a font or token is changed in one file. A frame page drops from ~370 KB to ~26 KB.
 
+- **Section-based background index.** The plugin scans the active page one top-level section at a time, to full depth with instances expanded (geometry, text, font family/size/weight, fill, component name, bound variable names), in 8 ms slices that yield to the UI and pause while an MCP or user operation is queued or running. An edit during a scan does not abort it: the section finishes and is scanned again once the document is quiet. New operations `index_refresh` (queues and returns at once; `id` re-scans one section) and `index_status`; progress shows in the plugin UI and in `figma_read index_status` (`index.coverage`, per-section state). Older plugins keep the depth-0 index.
+- The component catalogue is collected one page at a time in the background (progress per page) instead of one 40 s stall, and is refreshed when a component is created, renamed or deleted.
+
 ### Changed
 - **`figma_to_code` is HTML-only** and now writes a complete page: real exported SVG/PNG assets, literal font fallbacks, `<br>` for Figma line breaks, centred max-width layers, 1px outlines, no `absolute`/`relative` clash.
 - **Tokens become CSS variables.** Colours, uniform radii, gaps and uniform padding bound to a token are `var(--token)`; a value that differs in the node's own variable mode points at a mode variable (`--radius-8--mobile`). Without a token table or a matching mode the literal stays.
 - **Breaking:** `figma_to_code` no longer emits `react-shadcn`, `vue-tailwind`, `react-native`, `swiftui` or `clean-spec`; use `react-tailwind` or `html`. `target: "project"` supports those two as well.
+- The index keeps one entry per page and merges section scans into it instead of replacing it; the 50k node cap is a 300k total with an explicit `nodesTruncated`, bulk nodes no longer store a duplicate snapshot, and `text_style` is one merge shared by scans and patches (a rename no longer drops font info).
+- `figma_read refresh` re-queues the background scan and returns immediately with status (`nodeId` re-scans that section); an older plugin still runs the blocking scan.
 
 ### Fixed
 - An image fill under other layers (a hero photo with text on it) was dropped; it is now exported as the original image and becomes that layer's background with its children kept.
@@ -36,6 +41,9 @@
 - A `get_spec` read saved with `outputPath` that the plugin cut at its 50000-node budget now returns `truncated: true` and the notice in the JSON, not only in the file.
 - `read_nodes` resolves variable modes once per read (the resolver map rides the cursor), fetches library variables 16 at a time, and spends at most 3s per page; when it could not resolve every mode it returns `modesUnresolved: true` (also in `coverage` and the outline header) instead of silently showing default modes.
 - The per-document tab lock no longer splits when the `documentId` arrives after the tab registered (a request in flight kept one lock while the next took another), and idle locks are pruned so tabs without a `documentId` do not leak an entry each.
+- `search_nodes` (both entry points) says `cached:true` only when every section in scope is scanned and clean. Otherwise it answers from the live tree with `cached:false`, `complete:false` and `coverage:{scannedSections,totalSections,dirtySections,staleSections,nodes}`; a failed live search returns the partial hits flagged `stale:true`. Results carry `pageId`, and a depth-0 page scan no longer claims completeness.
+- A change on another page, an instance-override id (`I12:3;45:6`) and a created/renamed/deleted component are no longer dropped by the index: other pages keep their own index, overrides mark their owning section for a re-scan, and component changes reopen the catalogue.
+- After a plugin reconnect every section is marked stale and the revision restarts at 0 (it was left at the old value, so the next patch forced a resync); stale data is still served, flagged, while it is re-scanned in the background. A tab that shows a different document (a Draft duplicated again) starts a fresh index.
 
 ## [10.2.0] — 2026-12-09
 

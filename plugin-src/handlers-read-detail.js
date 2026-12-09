@@ -960,10 +960,12 @@ handlers.get_local_components = async function(params) {
   // A partial answer names the page to continue from; pass it back as fromPage.
   var firstPage = Math.max(0, (params && params.fromPage) | 0), resumePage = null;
   var pages = figma.root.children || [];
+  // toPage (exclusive) bounds the walk to a page range; the background indexer reads one at a time.
+  var lastPage = params && params.toPage ? Math.min(pages.length, params.toPage | 0) : pages.length;
   // loadAsync on every page can outlast the 60s operation timeout on a big file; stop at a
   // budget and return what was found, flagged partial, instead of timing out with nothing.
   var deadline = Date.now() + 40000, partial = false, pagesScanned = 0;
-  for (var pi = firstPage; pi < pages.length; pi++) {
+  for (var pi = firstPage; pi < lastPage; pi++) {
     if (Date.now() > deadline) { partial = true; resumePage = pi; break; }
     var page = pages[pi];
     if (typeof page.loadAsync === "function") await page.loadAsync();
