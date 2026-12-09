@@ -296,6 +296,8 @@ pub struct BridgeInner {
     pub mcp_sse_clients: HashMap<String, tokio::sync::mpsc::UnboundedSender<JsonRpcResponse>>,
     pub tasks: HashMap<String, TaskBinding>,
     pub last_cleanup_at: u64,
+    /// One tool lock per Figma document: tabs of the same file share it.
+    pub doc_locks: HashMap<String, Arc<tokio::sync::RwLock<()>>>,
 }
 
 impl BridgeInner {
@@ -340,6 +342,7 @@ impl BridgeState {
                 mcp_sse_clients: HashMap::new(),
                 tasks: HashMap::new(),
                 last_cleanup_at: 0,
+                doc_locks: HashMap::new(),
             })),
             task_scope: None,
             plugin_token: Uuid::new_v4().simple().to_string().into(),
@@ -1008,7 +1011,7 @@ impl BridgeState {
 
     pub async fn tool_target(&self, target: Option<&str>, task_id: Option<&str>, allow_disconnected: bool)
         -> Result<(String, Arc<tokio::sync::RwLock<()>>, Option<TaskBinding>), String> {
-        let inner = self.inner.lock().await;
+        let mut inner = self.inner.lock().await;
         let task = match task_id {
             Some(id) => Some(inner.tasks.get(id).cloned().ok_or_else(|| format!("Unknown taskId '{id}'. Start a task with figma_status task=start."))?),
             None => None,
@@ -1020,7 +1023,34 @@ impl BridgeState {
         if task.is_some() && target.is_some() && target != Some(sid.as_str()) && Self::checked_session_id(&inner, target)? != sid {
             return Err("taskId is bound to a different Figma tab".into());
         }
-        Ok((sid.clone(), inner.sessions.get(&sid).ok_or("Task session expired")?.tool_lock.clone(), task))
+        let session = inner.sessions.get(&sid).ok_or("Task session expired")?;
+        let key = session.document_id.clone().unwrap_or_else(|| sid.clone());
+        let lock = inner.doc_locks.entry(key).or_default().clone();
+        Ok((sid, lock, task))
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tabs_of_one_document_share_a_tool_lock() {
+        let state = BridgeState::new(0);
+        {
+            let mut inner = state.inner.lock().await;
+            for (id, doc) in [("a", Some("doc1")), ("b", Some("doc1")), ("c", Some("doc2")), ("d", None)] {
+                let mut s = crate::bridge::session::Session::new(id.into(), None);
+                s.document_id = doc.map(str::to_owned);
+                s.last_poll_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+                inner.sessions.insert(id.into(), s);
+            }
+        }
+        let lock = |id: &'static str| { let state = state.clone(); async move { state.tool_target(Some(id), None, false).await.unwrap().1 } };
+        let (a, b, c, d) = (lock("a").await, lock("b").await, lock("c").await, lock("d").await);
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, &c));
+        assert!(!Arc::ptr_eq(&c, &d));
+    }
 }

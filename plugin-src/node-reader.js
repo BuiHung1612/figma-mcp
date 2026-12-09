@@ -134,7 +134,7 @@ handlers.read_nodes = async function(params) {
       stack: [{ children: roots, next: 0, depth: 0, parentId: root === page || !root.parent || root.parent.type === "PAGE" ? null : root.parent.id }] };
   }
   if (state.pageId !== figma.currentPage.id || state.revision !== nodeRevision) throw new Error("Cursor expired after a page or document change");
-  var nodes = [], instances = [], bytes = 0, byteLimitReached = false;
+  var nodes = [], instances = [], boundRecords = [], bytes = 0, byteLimitReached = false;
   while (state.stack.length && nodes.length < limit && state.visited < 50000 && !byteLimitReached) {
     var started = Date.now();
     withInstanceVisibility(state.options.includeHidden, function() {
@@ -153,6 +153,7 @@ handlers.read_nodes = async function(params) {
         bytes += size;
         nodes.push(info);
         state.visited++;
+        if (info.boundVariables && typeof info.boundVariables === "object") boundRecords.push({ info: info, modes: nodeVariableModes(node) });
         if (node.type === "INSTANCE" && state.options.fields.indexOf("component") !== -1) instances.push({ info: info, node: node });
         if (children.length && cursor.depth < state.options.depth) {
           state.stack.push({ children: children, next: 0, depth: cursor.depth + 1, parentId: node.id });
@@ -167,13 +168,14 @@ handlers.read_nodes = async function(params) {
   while (state.stack.length && state.stack[state.stack.length - 1].next >= state.stack[state.stack.length - 1].children.length) state.stack.pop();
   var componentResolution = instances.length ? await resolveInstanceComponents(instances) : null;
   if (state.pageId !== figma.currentPage.id || state.revision !== nodeRevision) throw new Error("Document changed during read; retry read_nodes");
+  if (boundRecords.length) { try { await enrichBoundVariableModes(boundRecords); } catch (e) {} }
   var names = state.options.names ? await resolveReferenceNames(nodes) : undefined;
   var nextCursor = null;
   if (state.stack.length && state.visited < 50000) {
     nextCursor = "nodes:" + (++nodeReadSequence);
     nodeReadCursors.set(nextCursor, state);
-    // ponytail: keep 16 in-flight traversals; clients restart older cursors if evicted.
-    if (nodeReadCursors.size > 16) nodeReadCursors.delete(nodeReadCursors.keys().next().value);
+    // A 30-frame outline fan-out holds one cursor per frame; clients also restart once on "Cursor expired".
+    if (nodeReadCursors.size > 64) nodeReadCursors.delete(nodeReadCursors.keys().next().value);
   }
   return { schemaVersion: 4, pageId: state.pageId, revision: state.revision, scope: state.options,
     nodes: nodes, nextCursor: nextCursor, complete: !state.stack.length, totalRead: state.visited,

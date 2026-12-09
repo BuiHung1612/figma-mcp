@@ -524,12 +524,16 @@ handlers.get_design_context = async function(params) {
 
   // Same rule as sanitize_token_name in src/mcp/tokens.rs, so var(--x) here
   // matches the custom properties figma_to_code target=tokens exports.
+  // Limitation: the Rust exporter may prepend a user-chosen prefix (prefix=) or a collection
+  // name for colliding names; this reader cannot know either, so var(--x) is exact only for
+  // an unprefixed export.
+  var keepChar;
+  try { var keepRe = new RegExp("[\\p{L}\\p{N}]", "u"); keepChar = function(ch) { return keepRe.test(ch); }; }
+  catch (e) { keepChar = function(ch) { return /[0-9]/.test(ch) || ch.toLowerCase() !== ch.toUpperCase(); }; }
   function tokenCssName(name) {
     var s = String(name).trim().replace(/[\/ _.]/g, "-"), out = "";
-    for (var ci = 0; ci < s.length; ci++) {
-      var ch = s.charAt(ci);
-      if (ch === "-" || /[0-9]/.test(ch) || ch.toLowerCase() !== ch.toUpperCase()) out += ch;
-    }
+    // for..of walks code points so astral letters are not split into surrogates.
+    for (var ch of s) { if (ch === "-" || keepChar(ch)) out += ch; }
     return out.replace(/^-+|-+$/g, "").toLowerCase();
   }
 
@@ -1085,10 +1089,22 @@ handlers.get_variables = async function() {
     var resolvedTokensMap = {};
     var resolvedTokensByMode = {}; // modeName -> { variable: value }, so Mobile frames are not read with Website values
     var diagnostics = [];
+    // Two collections may define the same bare name with different values; these maps are keyed
+    // by bare name, so such names are dropped from every map and reported as ambiguousTokens.
+    var tokenOwner = {}, ambiguous = {};
+    function putToken(target, scope, col, name, value) {
+      var key = scope + "\u0000" + name;
+      if (Object.prototype.hasOwnProperty.call(target, name)) {
+        if (tokenOwner[key] !== col.id && JSON.stringify(target[name]) !== JSON.stringify(value)) ambiguous[name] = true;
+        return;
+      }
+      target[name] = value;
+      tokenOwner[key] = col.id;
+    }
     function byMode(col, modeId, name, value) {
       var m = col.modes.filter(function(x) { return x.modeId === modeId; })[0];
       if (!m) return;
-      (resolvedTokensByMode[m.name] = resolvedTokensByMode[m.name] || {})[name] = value;
+      putToken(resolvedTokensByMode[m.name] = resolvedTokensByMode[m.name] || {}, m.name, col, name, value);
     }
     for (var cacheId in varsById) variableCache.set(cacheId, varsById[cacheId]);
 
@@ -1106,7 +1122,7 @@ handlers.get_variables = async function() {
             if (val && typeof val === "object" && "r" in val && "g" in val && "b" in val) {
               var hexVal = rgbToHex(val, val.a);
               values[modeId] = hexVal;
-              if (modeId === col.defaultModeId) resolvedTokensMap[v.name] = hexVal;
+              if (modeId === col.defaultModeId) putToken(resolvedTokensMap, "", col, v.name, hexVal);
               byMode(col, modeId, v.name, hexVal);
             } else if (val && typeof val === "object" && val.type === "VARIABLE_ALIAS" && val.id) {
               var modeName = col.modes.filter(function(m) { return m.modeId === modeId; })[0];
@@ -1125,11 +1141,11 @@ handlers.get_variables = async function() {
                 resolvedValue: finalHexOrVal,
               };
               if (finalHexOrVal === null || finalHexOrVal === undefined) diagnostics.push({ variableId: v.id, modeId: modeId, message: "Unresolved alias " + val.id });
-              if (modeId === col.defaultModeId && finalHexOrVal !== null && finalHexOrVal !== undefined) resolvedTokensMap[v.name] = finalHexOrVal;
+              if (modeId === col.defaultModeId && finalHexOrVal !== null && finalHexOrVal !== undefined) putToken(resolvedTokensMap, "", col, v.name, finalHexOrVal);
               if (finalHexOrVal !== null && finalHexOrVal !== undefined) byMode(col, modeId, v.name, finalHexOrVal);
             } else {
               values[modeId] = val;
-              if (modeId === col.defaultModeId && val !== undefined && val !== null) resolvedTokensMap[v.name] = val;
+              if (modeId === col.defaultModeId && val !== undefined && val !== null) putToken(resolvedTokensMap, "", col, v.name, val);
               if (val !== undefined && val !== null) byMode(col, modeId, v.name, val);
             }
           }
@@ -1160,7 +1176,12 @@ handlers.get_variables = async function() {
   stalledVariableLookups.splice(0).forEach(function(label) {
     diagnostics.push({ message: "Figma did not answer " + label + " within 2s; value left unresolved" });
   });
-  return { schemaVersion: 2, collections: collections, resolvedTokens: resolvedTokensMap, resolvedTokensByMode: resolvedTokensByMode, diagnostics: diagnostics };
+  var ambiguousTokens = Object.keys(ambiguous).sort();
+  ambiguousTokens.forEach(function(name) {
+    delete resolvedTokensMap[name];
+    for (var modeKey in resolvedTokensByMode) delete resolvedTokensByMode[modeKey][name];
+  });
+  return { schemaVersion: 2, collections: collections, resolvedTokens: resolvedTokensMap, resolvedTokensByMode: resolvedTokensByMode, ambiguousTokens: ambiguousTokens, diagnostics: diagnostics };
 };
 
 handlers.get_variable_tokens = handlers.get_variables;

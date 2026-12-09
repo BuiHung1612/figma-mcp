@@ -74,7 +74,16 @@ pub(super) fn compact(data: &Value) -> Value {
     if result.to_string().len() < original.to_string().len() { result } else { original }
 }
 
-pub(super) async fn read_all(bridge: &BridgeHandle, mut params: Value, session: Option<&str>) -> Result<Value,String> {
+/// Reads every page of a traversal. The plugin keeps a bounded set of cursors, so one
+/// "Cursor expired" restarts the whole read once.
+pub(super) async fn read_all(bridge: &BridgeHandle, params: Value, session: Option<&str>) -> Result<Value,String> {
+    match read_pages(bridge, params.clone(), session).await {
+        Err(e) if e.contains("Cursor expired") => read_pages(bridge, params, session).await,
+        other => other,
+    }
+}
+
+async fn read_pages(bridge: &BridgeHandle, mut params: Value, session: Option<&str>) -> Result<Value,String> {
     let mut nodes = Vec::new();
     let mut resolved = 0;
     let mut components_truncated = false;
@@ -83,19 +92,28 @@ pub(super) async fn read_all(bridge: &BridgeHandle, mut params: Value, session: 
         let mut page = bridge.send_operation("read_nodes",params,session).await?;
         resolved += page["componentResolution"]["resolved"].as_u64().unwrap_or(0);
         components_truncated |= page["componentResolution"]["truncated"] == true;
-        nodes.extend(page["nodes"].as_array().ok_or("Reader returned no nodes")?.iter().cloned());
+        let Value::Array(page_nodes) = page["nodes"].take() else { return Err("Reader returned no nodes".into()) };
+        nodes.extend(page_nodes);
         if let Some(page_names) = page["names"].as_object() {
             for (id,name) in page_names { names.insert(id.clone(),name.clone()); }
         }
         if let Some(cursor) = page["nextCursor"].as_str() {
             params = json!({"cursor":cursor,"limit":500});
         } else {
-            page["nodes"] = json!(nodes);
+            page["nodes"] = Value::Array(nodes);
             page["componentResolution"] = json!({"resolved":resolved,"truncated":components_truncated});
             if !names.is_empty() { page["names"] = Value::Object(names); }
             return Ok(page);
         }
     }
+}
+
+/// Unmissable first line when the plugin stopped reading (50000-node budget): the rest of the
+/// subtree is absent, not merely paginated.
+pub(super) fn truncation_notice(data: &Value) -> String {
+    if data["complete"] == true || data["nextCursor"].is_string() { return String::new(); }
+    format!("# TRUNCATED: the plugin stopped after {} nodes ({}), so the rest of this subtree is NOT in this output. Read narrower sections instead: get_spec mode=outline with nodeIds of the child frames.\n",
+        data["totalRead"], if data["budgetReached"] == true { "node budget reached" } else { "read incomplete" })
 }
 
 pub(super) async fn get_spec(bridge: BridgeHandle, args: Value) -> ToolResult {
@@ -136,7 +154,9 @@ pub(super) async fn get_spec(bridge: BridgeHandle, args: Value) -> ToolResult {
             "hint":"Raw records saved outside context. Read a section with nodeId + mode:spec, or one node with mode:detail."}).to_string());
     }
     let raw_bytes = data.to_string().len();
-    let mut out = compact(&data);
+    let mut out = if args["detail"] == "full" { data.clone() } else { compact(&data) };
+    let notice = truncation_notice(&data);
+    if !notice.is_empty() { out["truncated"] = json!(notice.trim()); }
     out["coverage"] = coverage;
     out["rawBytes"] = json!(raw_bytes);
     out["mustCheck"] = json!(super::outline::must_check(&data).trim());
@@ -169,6 +189,7 @@ async fn outline(bridge: &BridgeHandle, mut params: Value, args: &Value, session
     let header = format!("{checks}# outline nodes={} lines={} complete={}{}\n",
         coverage["nodesReturned"], text.lines().count(), coverage["subtreeComplete"],
         if data["componentResolution"]["truncated"] == true { " (instance components truncated)" } else { "" });
+    let header = format!("{}{header}", truncation_notice(&data));
     if let Some(path) = args["outputPath"].as_str() {
         let path = std::path::Path::new(path);
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -246,6 +267,40 @@ mod tests {
         assert_eq!(saved["nodes"][1]["fontSize"],15.5);
         responder.await.unwrap();
         tokio::fs::remove_file(path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_all_restarts_once_when_a_cursor_expired() {
+        let state = crate::bridge::server::BridgeState::new(0);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut session = crate::bridge::session::Session::new("s".into(),None);
+        session.ws_tx = Some(tx);
+        state.inner.lock().await.sessions.insert("s".into(),session);
+        let responder_state = state.clone();
+        let responder = tokio::spawn(async move {
+            let replies = [
+                Ok(json!({"nodes":[{"id":"a"}],"nextCursor":"c1","complete":false})),
+                Err("Cursor expired; start a new read_nodes request".to_string()),
+                Ok(json!({"nodes":[{"id":"a"},{"id":"b"}],"nextCursor":null,"complete":true})),
+            ];
+            for reply in replies {
+                let message = tokio::time::timeout(std::time::Duration::from_secs(2),rx.recv()).await.unwrap().unwrap();
+                let request: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                let mut inner = responder_state.inner.lock().await;
+                inner.sessions.get_mut("s").unwrap().pending.remove(request["id"].as_str().unwrap()).unwrap().sender.send(reply).unwrap();
+            }
+        });
+        let data = read_all(&BridgeHandle::Direct(state),json!({"id":"root"}),Some("s")).await.unwrap();
+        assert_eq!(data["nodes"].as_array().unwrap().len(),2);
+        responder.await.unwrap();
+    }
+
+    #[test]
+    fn truncation_is_called_out_when_the_node_budget_stops_a_read() {
+        let cut = truncation_notice(&json!({"complete":false,"nextCursor":null,"totalRead":50000,"budgetReached":true}));
+        assert!(cut.starts_with("# TRUNCATED") && cut.contains("50000"));
+        assert!(truncation_notice(&json!({"complete":true,"nextCursor":null})).is_empty());
+        assert!(truncation_notice(&json!({"complete":false,"nextCursor":"c"})).is_empty());
     }
 
     #[test]

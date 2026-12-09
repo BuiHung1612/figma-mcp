@@ -294,18 +294,46 @@ fn build_tokens(
         set.diagnostics.extend(diags.iter().map(Value::to_string));
     }
     if let Some(cols) = vars["collections"].as_array() {
+        // Sanitized names held by more than one collection get the collection name as a prefix
+        // (only those), so one export never fails on a cross-collection name clash. Mode blocks
+        // pass `scopeCollections` so they prefix exactly like :root does.
+        let in_scope = |col: &Value| !collection.is_some_and(|f| !col["name"].as_str().unwrap_or("").to_lowercase().contains(&f.to_lowercase()));
+        let mut seen = BTreeMap::<String, usize>::new();
+        for col in vars["scopeCollections"].as_array().unwrap_or(cols).iter().filter(|c| in_scope(c)) {
+            for var in col["variables"].as_array().into_iter().flatten() {
+                *seen.entry(sanitize_token_name(var["name"].as_str().unwrap_or(""))).or_default() += 1;
+            }
+        }
+        // A mode no collection has is a typo: fail. One that only some lack falls back below.
+        if mode.is_some() {
+            let mut errors = cols.iter().filter(|c| in_scope(c)).map(|c| mode_id(c, mode));
+            if let Some(first) = errors.next() {
+                if first.is_err() && errors.all(|r| r.is_err()) { first?; }
+            }
+        }
         for col in cols {
             let name = col["name"].as_str().unwrap_or("");
-            if collection.is_some_and(|f| !name.to_lowercase().contains(&f.to_lowercase())) {
+            if !in_scope(col) {
                 continue;
             }
-            let selected = mode_id(col, mode)?;
+            let selected = match mode_id(col, mode) {
+                Ok(id) => id,
+                Err(e) => {
+                    set.diagnostics.push(format!("{e}; exported the default mode values for this collection"));
+                    mode_id(col, None)?
+                }
+            };
             let variables = col["variables"]
                 .as_array()
                 .ok_or("Collection is missing variables")?;
             for var in variables {
                 let name = var["name"].as_str().ok_or("Variable is missing name")?;
-                let clean = set.claim(name)?;
+                let plain = sanitize_token_name(name);
+                let clean = if seen.get(&plain).is_some_and(|n| *n > 1) {
+                    let prefixed = set.claim(&format!("{}-{plain}", sanitize_token_name(col["name"].as_str().unwrap_or(""))))?;
+                    set.diagnostics.push(format!("{name}: defined in several collections; exported as {prefixed}"));
+                    prefixed
+                } else { set.claim(name)? };
                 let value = var
                     .get("values")
                     .or_else(|| var.get("valuesByMode"))
@@ -633,7 +661,8 @@ pub fn generate_tokens(
                         entry["collections"].as_array_mut().unwrap().push(c);
                     }
                 }
-                for (name, mode_vars) in modes {
+                for (name, mut mode_vars) in modes {
+                    mode_vars["scopeCollections"] = json!(cols);
                     let s = build_tokens(&json!({}), &mode_vars, collection, None)?;
                     let clean = sanitize_token_name(&name);
                     let selector = if clean.contains("dark") || clean.contains("night") { format!(".dark, [data-theme=\"{clean}\"]") } else { format!("[data-theme=\"{clean}\"]") };
@@ -776,6 +805,24 @@ mod tests {
             .diagnostics
             .iter()
             .any(|d| d.contains("target width/height")));
+    }
+
+    #[test]
+    fn colliding_names_get_a_collection_prefix_and_a_missing_mode_falls_back() {
+        let vars = json!({"collections": [
+            {"name":"Brand","modes":[{"id":"a1","name":"Light"},{"id":"a2","name":"Dark"}],"defaultModeId":"a1","variables":[
+                {"name":"Primary","resolvedType":"COLOR","values":{"a1":"#111111","a2":"#222222"}},
+                {"name":"only-brand","resolvedType":"COLOR","values":{"a1":"#333333","a2":"#444444"}}]},
+            {"name":"Theme","modes":[{"id":"b1","name":"Light"}],"defaultModeId":"b1","variables":[
+                {"name":"primary","resolvedType":"COLOR","values":{"b1":"#555555"}}]}]});
+        let css = generate_tokens(&json!({}), &vars, "css", None, None, None).unwrap();
+        assert!(css.contains("--brand-primary: #111111;") && css.contains("--theme-primary: #555555;"), "{css}");
+        assert!(css.contains("--only-brand: #333333;") && !css.contains("--primary:"), "{css}");
+        assert!(css.contains("[data-theme=\"dark\"] {\n  --brand-primary: #222222;"), "{css}");
+        // Theme has no Dark mode: the export still succeeds, using its default values, and says so.
+        let dark = generate_tokens(&json!({}), &vars, "css", None, Some("Dark"), None).unwrap();
+        assert!(dark.contains("--brand-primary: #222222;") && dark.contains("--theme-primary: #555555;"), "{dark}");
+        assert!(dark.contains("Mode 'Dark' not found in \"Theme\""), "{dark}");
     }
 
     #[test]

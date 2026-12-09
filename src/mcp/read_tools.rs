@@ -30,31 +30,54 @@ fn without(value: impl serde::Serialize, keys: &[&str]) -> Value {
     value
 }
 
+/// File for one fan-out target: the node id (or query) goes before the extension so N targets
+/// write N files instead of overwriting one.
+fn target_path(path: &str, target: &Value, taken: &mut std::collections::HashSet<String>) -> String {
+    let raw = target.as_str().unwrap_or("item");
+    let mut safe: String = raw.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).take(40).collect();
+    if !taken.insert(safe.clone()) { safe = format!("{safe}-{}", taken.len()); taken.insert(safe.clone()); }
+    let p = std::path::Path::new(path);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
+    let name = match p.extension().and_then(|e| e.to_str()) { Some(ext) => format!("{stem}-{safe}.{ext}"), None => format!("{stem}-{safe}") };
+    p.with_file_name(name).to_string_lossy().into_owned()
+}
+
 /// `nodeIds` (or `queries` for search_nodes) runs one operation over many targets in a single call,
-/// so the agent does not read frame after frame. inspect_node already takes `nodeIds` natively.
+/// so the agent does not read frame after frame. Every item is routed like a standalone call.
 fn fan_out(args: &Value) -> Option<Value> {
-    let op = args["operation"].as_str().filter(|o| !matches!(*o, "batch" | "inspect_node"))?;
+    let op = super::server::read_operation(args).filter(|o| *o != "batch")?;
     let (key, single, list) = if let Some(l) = args["nodeIds"].as_array() { ("nodeIds", "nodeId", l) }
         else if let Some(l) = args["queries"].as_array() { ("queries", "query", l) } else { return None };
+    let mut taken = std::collections::HashSet::new();
     let operations: Vec<Value> = list.iter().map(|target| {
         let mut item = args.clone();
-        item.as_object_mut().map(|o| o.remove(key));
+        if let Some(o) = item.as_object_mut() { for k in [key, "op", "action", "command"] { o.remove(k); } }
+        item["operation"] = json!(op);
         item[single] = target.clone();
+        if let Some(path) = args["outputPath"].as_str() { item["outputPath"] = json!(target_path(path, target, &mut taken)); }
         item
     }).collect();
-    Some(json!({"operation": "batch", "op": op, "operations": operations, "sessionId": args["sessionId"], "taskId": args["taskId"]}))
+    Some(json!({"operation": "batch", "operations": operations, "sessionId": args["sessionId"], "taskId": args["taskId"]}))
 }
+
+/// One batch item goes through the same routing as a standalone call.
+async fn run_item(bridge: BridgeHandle, mut item: Value) -> ToolResult {
+    if let Some(op) = super::server::read_operation(&item).map(str::to_owned) { item["operation"] = json!(op); }
+    match super::tools::route("figma_read", &mut item).as_str() {
+        "figma_inspect_node" => inspect_node(bridge, item).await,
+        "figma_rules" => figma_rules(bridge, item).await,
+        "figma_index" => figma_index(bridge, item).await,
+        _ => figma_read(bridge, item).await,
+    }
+}
+
+/// At most this many batch items are in flight: the plugin works serially and the 60s timeout
+/// starts at dispatch, so a 30-item fan-out must not dispatch everything at once.
+const MAX_IN_FLIGHT: usize = 6;
 
 pub(super) async fn figma_read(bridge: BridgeHandle, args: Value) -> ToolResult {
     let args = fan_out(&args).unwrap_or(args);
-    let raw_operation = match args.get("operation")
-        .or_else(|| args.get("op"))
-        .or_else(|| args.get("action"))
-        .or_else(|| args.get("command"))
-        .and_then(|v| v.as_str()) {
-        Some(op) => op,
-        None => return ToolResult::error("'operation' is required"),
-    };
+    let Some(raw_operation) = super::server::read_operation(&args) else { return ToolResult::error("'operation' is required") };
 
     // Calls the handler directly, never through the tab lock: re-taking a shared lock under a
     // queued writer would deadlock. Exports and refresh move the viewport, so they stay out.
@@ -62,18 +85,28 @@ pub(super) async fn figma_read(bridge: BridgeHandle, args: Value) -> ToolResult 
         let Some(items) = args["operations"].as_array().filter(|a| (1..=MAX_BATCH).contains(&a.len())) else {
             return ToolResult::error(format!("batch needs 'operations' (1-{MAX_BATCH} figma_read argument objects), or nodeIds / queries with an operation"));
         };
-        if let Some(bad) = items.iter().find_map(|i| i["operation"].as_str().filter(|o| matches!(*o, "batch" | "screenshot" | "export_image" | "export_svg" | "refresh" | "export_icons"))) {
+        if let Some(bad) = items.iter().find_map(|i| super::server::read_operation(i).filter(|o| matches!(*o, "batch" | "refresh") || super::server::is_exporting_operation(o))) {
             return ToolResult::error(format!("'{bad}' cannot run inside a batch; call it on its own"));
         }
+        if items.iter().any(|i| i["nodeIds"].is_array() || i["queries"].is_array()) {
+            return ToolResult::error("batch items take one nodeId/query each; put nodeIds/queries on the outer call");
+        }
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
         let runs = items.iter().map(|item| {
             let mut item = item.clone();
-            for key in ["sessionId", "taskId"] { if item.get(key).is_none() && args.get(key).is_some() { item[key] = args[key].clone(); } }
-            let bridge = bridge.clone();
+            // The outer call owns the tab and task; an item cannot retarget itself.
+            for key in ["sessionId", "taskId"] {
+                match args.get(key).filter(|v| !v.is_null()) { Some(v) => item[key] = v.clone(), None => { item.as_object_mut().map(|o| o.remove(key)); } }
+            }
+            let (bridge, gate) = (bridge.clone(), gate.clone());
             async move {
+                let _permit = gate.acquire_owned().await;
                 let (operation, target) = (item["operation"].clone(), item.get("nodeId").or_else(|| item.get("query")).cloned().unwrap_or(Value::Null));
-                let result = Box::pin(figma_read(bridge, item)).await;
+                let result = Box::pin(run_item(bridge, item)).await;
                 let text = result.content.iter().filter_map(|c| c.text.as_deref()).collect::<Vec<_>>().join("\n");
-                json!({"operation": operation, "target": target, "ok": result.is_error != Some(true), "result": text})
+                let mut entry = json!({"operation": operation, "target": target, "ok": result.is_error != Some(true), "result": text});
+                if let Some(saved) = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["savedTo"].as_str().map(str::to_owned)) { entry["savedTo"] = json!(saved); }
+                entry
             }
         });
         return ToolResult::text(json!({"results": futures_util::future::join_all(runs).await}).to_string());
@@ -311,6 +344,51 @@ pub(super) async fn figma_read(bridge: BridgeHandle, args: Value) -> ToolResult 
 
             ToolResult::text(serde_json::to_string(&data).unwrap_or_default())
         }
+        Err(e) => ToolResult::error(e),
+    }
+}
+
+/// `figma_read inspect_node`: CSS, layout, tokens and typography of one node (selection by default).
+pub(super) async fn inspect_node(bridge: BridgeHandle, args: Value) -> ToolResult {
+    let session_id = args.get("sessionId").and_then(|v| v.as_str());
+    if !bridge.is_plugin_connected(session_id).await {
+        return ToolResult::error("Figma plugin not connected. Run the 'Figma Rust MCP Bridge' plugin in Figma Desktop first.");
+    }
+
+    let mut node_id = args.get("nodeId")
+        .or_else(|| args.get("id"))
+        .or_else(|| args.get("node_id"))
+        .or_else(|| args.get("targetId"))
+        .or_else(|| args.get("target_id"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let node_name = args.get("nodeName")
+        .or_else(|| args.get("name"))
+        .or_else(|| args.get("node_name"))
+        .and_then(|v| v.as_str());
+
+    // If neither nodeId nor nodeName is passed, fallback to currently active selection ID
+    if node_id.is_none() && node_name.is_none() {
+        if let BridgeHandle::Direct(ref state) = bridge {
+            if let Some(active_sel) = state.get_active_selection(session_id).await {
+                if let Some(first_sel) = active_sel.selection.first() {
+                    if let Some(id) = first_sel.get("id").and_then(|v| v.as_str()) {
+                        node_id = Some(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut op_params = json!({"depth":0,"fields":["geometry","content","text","style","layout","tokens","component"]});
+    if let Some(ref nid) = node_id { op_params["id"] = json!(nid); }
+    if let Some(nname) = node_name { op_params["name"] = json!(nname); }
+    for key in ["fields","depth","limit","includeHidden","expandInstances"] {
+        if let Some(value) = args.get(key) { op_params[key] = value.clone(); }
+    }
+
+    match bridge.send_operation("read_nodes", op_params, session_id).await {
+        Ok(data) => ToolResult::text(crate::mcp::semantic_optimizer::compress_tree(&data, args["detail"].as_str() != Some("full")).to_string()),
         Err(e) => ToolResult::error(e),
     }
 }
@@ -795,7 +873,9 @@ mod tests {
         assert!(ops[1]["nodeId"] == "1:2" && ops[1]["mode"] == "outline" && ops[1].get("nodeIds").is_none());
         let q = fan_out(&json!({"operation":"search_nodes","queries":["Header","Footer"]})).unwrap();
         assert_eq!(q["operations"][0]["query"], "Header");
-        assert!(fan_out(&json!({"operation":"inspect_node","nodeIds":["1:1"]})).is_none());
+        let i = fan_out(&json!({"op":"inspect_node","nodeIds":["1:1"]})).unwrap();
+        assert_eq!((i["operations"][0]["operation"].as_str(), i["operations"][0]["nodeId"].as_str()), (Some("inspect_node"), Some("1:1")));
+        assert!(i["operations"][0].get("op").is_none());
         assert!(fan_out(&json!({"operation":"get_spec","nodeId":"1:1"})).is_none());
     }
 

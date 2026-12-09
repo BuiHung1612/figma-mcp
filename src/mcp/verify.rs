@@ -7,7 +7,7 @@ fn css_font_weight(value: &str) -> Option<u16> {
     let value = value.strip_suffix("italic").unwrap_or(&value);
     match value {
         "thin" => Some(100), "extralight" | "ultralight" => Some(200), "light" => Some(300),
-        "regular" | "normal" | "" => Some(400), "medium" => Some(500), "semibold" => Some(600),
+        "regular" | "normal" | "book" | "" => Some(400), "medium" => Some(500), "semibold" | "demibold" | "demi" => Some(600),
         "bold" => Some(700), "extrabold" | "ultrabold" => Some(800), "black" | "heavy" => Some(900),
         _ => value.parse::<u16>().ok().filter(|w| (1..=1000).contains(w)),
     }
@@ -515,6 +515,14 @@ mod tests {
         assert!(compare_design_metrics(&spec, &bad).1.iter().any(|d| d.name == "boxShadow"));
         let none = HashMap::from([("box-shadow".into(), "none".into())]);
         assert!(compare_design_metrics(&spec, &none).1.iter().any(|d| d.name == "boxShadow"));
+    }
+
+    #[test]
+    fn demi_and_book_weight_names_match_the_plugin() {
+        assert_eq!(css_font_weight("Demi Bold"), Some(600));
+        assert_eq!(css_font_weight("Demi"), Some(600));
+        assert_eq!(css_font_weight("Book Italic"), Some(400));
+        assert_eq!(css_font_weight("600"), Some(600));
     }
 
     #[test]
