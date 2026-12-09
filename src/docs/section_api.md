@@ -17,6 +17,10 @@ Use `figma_read { operation: "read_nodes", nodeId, fields, limit }` (optionally 
 
 To implement a screen, read each frame with `figma_read { operation: "get_spec", nodeId, mode: "outline" }`: one line per layer with font, color, spacing, radius and the bound variable / text-style names, vectors pruned and repeated blocks collapsed. Map those names to the codebase tokens instead of guessing from screenshots.
 
+Read many nodes in one call instead of one call per node: `figma_read { operation: "get_spec", mode: "outline", nodeIds: [...] }` (any read operation accepts `nodeIds`), `{ operation: "search_nodes", queries: ["Header", "Footer"] }`, or `{ operation: "batch", operations: [ {...}, {...} ] }` (up to 30 mixed reads, run in parallel; exports and screenshots excluded). Each result carries its `target`.
+
+Variables can hold a different number per mode (`radius-8` is 8 in Website and 6 in Mobile). The outline prints the value resolved for the node's own mode (`r6(radius-8)`) and a `# MODES` line lists every token resolved in a non-default mode: use that number, not the token name or the Website value. The header's MUST-CHECK list names every icon (8-64px), shadow and font weight with ids; `zoomIcons: true` saves 4x crops of the icons.
+
 ---
 
 ## Query nodes

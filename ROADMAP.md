@@ -1,6 +1,6 @@
 # 🗺️ Figma Rust MCP Roadmap
 
-> Current release: **v10.1.0**. Shipped detail lives in [CHANGELOG.md](CHANGELOG.md); this file only tracks what is next.
+> Current release: **v10.2.0**. Shipped detail lives in [CHANGELOG.md](CHANGELOG.md); this file only tracks what is next.
 
 ---
 

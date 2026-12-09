@@ -154,7 +154,10 @@ fn measure_snippet(selector: &str) -> String {
   const computedStyles = Object.fromEntries(keys.map(k => [k, cs.getPropertyValue(k)]));
   const all = [el, ...el.querySelectorAll("*")];
   const texts = all.filter(n => n.children.length === 0 && n.textContent.trim()).map(n => n.textContent.trim());
-  const iconCount = el.querySelectorAll("svg, img, [class*=icon]").length;
+  // Same bounds as the Figma side (8-64px); a wrapper holding an svg/img counts once, nested svg parts never.
+  const small = n => {{ const r = n.getBoundingClientRect(); return r.width >= 8 && r.height >= 8 && r.width <= 64 && r.height <= 64; }};
+  const iconCount = all.filter(n => small(n) && !n.parentElement?.closest("svg") &&
+    (n.matches("svg, img") || (n.matches("[class*=icon]") && !n.querySelector("svg, img")))).length;
   const shadowCount = all.filter(n => {{ const s = getComputedStyle(n).boxShadow; return s && s !== "none"; }}).length;
   return {{ computedStyles, rendered: {{ texts, iconCount, shadowCount }} }};
 }})()"#, sel = json!(selector))

@@ -128,6 +128,18 @@ pub(super) async fn token_sources(bridge: &BridgeHandle, session_id: Option<&str
     }
 }
 
+/// Whether a tool call may run beside other reads. Names are the internal ones `route` produced.
+/// zoomIcons exports PNGs (moves the viewport), so it is exclusive even inside a batch.
+fn shares_tab(tool: &str, args: &Value) -> bool {
+    let moves_viewport = |a: &Value| matches!(a["operation"].as_str(), Some("screenshot" | "export_image" | "export_svg")) || a["zoomIcons"] == true;
+    match tool {
+        "figma_read" => !moves_viewport(args) && !args["operations"].as_array().is_some_and(|ops| ops.iter().any(moves_viewport)),
+        "figma_index" => args["operation"].as_str() != Some("refresh"),
+        "figma_inspect_node" | "figma_rules" | "figma_get_tokens" | "figma_verify_ui" | "figma_to_code" | "figma_match_components" => true,
+        _ => false,
+    }
+}
+
 pub(super) fn is_supported_read_operation(operation: &str) -> bool {
     matches!(
         operation,
@@ -317,13 +329,7 @@ async fn handle_tool_call_inner(bridge: BridgeHandle, params: Option<Value>) -> 
             };
             let busy = std::time::Duration::from_secs(120);
             // Pure reads share the tab; writes, tasks and viewport-moving exports stay exclusive.
-            let shared = match call_params.name.as_str() {
-                // Names here are the internal ones `route` produced.
-                "figma_read" => !matches!(args["operation"].as_str(), Some("screenshot" | "export_image" | "export_svg")),
-                "figma_index" => args["operation"].as_str() != Some("refresh"),
-                "figma_inspect_node" | "figma_rules" | "figma_get_tokens" | "figma_verify_ui" | "figma_to_code" | "figma_match_components" => true,
-                _ => false,
-            };
+            let shared = shares_tab(call_params.name.as_str(), &args);
             tool_guard = if shared {
                 tokio::time::timeout(busy, lock.read_owned()).await.ok().map(|g| Box::new(g) as Box<dyn std::any::Any + Send>)
             } else {
@@ -788,7 +794,19 @@ async fn handle_tool_call_inner(bridge: BridgeHandle, params: Option<Value>) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::is_supported_read_operation;
+    use super::{is_supported_read_operation, shares_tab};
+
+    #[test]
+    fn exports_and_zoom_icons_take_the_tab_exclusively_reads_share_it() {
+        use serde_json::json;
+        assert!(shares_tab("figma_read", &json!({"operation":"get_spec","mode":"outline"})));
+        assert!(shares_tab("figma_read", &json!({"operation":"batch","operations":[{"operation":"get_spec"}]})));
+        assert!(!shares_tab("figma_read", &json!({"operation":"get_spec","zoomIcons":true})));
+        assert!(!shares_tab("figma_read", &json!({"operation":"get_spec","nodeIds":["1:1"],"zoomIcons":true})));
+        assert!(!shares_tab("figma_read", &json!({"operation":"batch","operations":[{"operation":"get_spec","zoomIcons":true}]})));
+        assert!(!shares_tab("figma_read", &json!({"operation":"screenshot"})));
+        assert!(!shares_tab("figma_write", &json!({})));
+    }
 
     #[tokio::test]
     async fn typography_tool_uses_cached_canonical_read_and_reports_timing() {

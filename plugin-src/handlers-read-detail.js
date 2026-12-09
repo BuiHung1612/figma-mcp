@@ -1083,7 +1083,13 @@ handlers.get_variables = async function() {
     } catch(e) { /* fall back to per-id lookups */ }
 
     var resolvedTokensMap = {};
+    var resolvedTokensByMode = {}; // modeName -> { variable: value }, so Mobile frames are not read with Website values
     var diagnostics = [];
+    function byMode(col, modeId, name, value) {
+      var m = col.modes.filter(function(x) { return x.modeId === modeId; })[0];
+      if (!m) return;
+      (resolvedTokensByMode[m.name] = resolvedTokensByMode[m.name] || {})[name] = value;
+    }
     for (var cacheId in varsById) variableCache.set(cacheId, varsById[cacheId]);
 
     for (var ci = 0; ci < localCollections.length; ci++) {
@@ -1101,6 +1107,7 @@ handlers.get_variables = async function() {
               var hexVal = rgbToHex(val, val.a);
               values[modeId] = hexVal;
               if (modeId === col.defaultModeId) resolvedTokensMap[v.name] = hexVal;
+              byMode(col, modeId, v.name, hexVal);
             } else if (val && typeof val === "object" && val.type === "VARIABLE_ALIAS" && val.id) {
               var modeName = col.modes.filter(function(m) { return m.modeId === modeId; })[0];
               var modeMap = {};
@@ -1119,9 +1126,11 @@ handlers.get_variables = async function() {
               };
               if (finalHexOrVal === null || finalHexOrVal === undefined) diagnostics.push({ variableId: v.id, modeId: modeId, message: "Unresolved alias " + val.id });
               if (modeId === col.defaultModeId && finalHexOrVal !== null && finalHexOrVal !== undefined) resolvedTokensMap[v.name] = finalHexOrVal;
+              if (finalHexOrVal !== null && finalHexOrVal !== undefined) byMode(col, modeId, v.name, finalHexOrVal);
             } else {
               values[modeId] = val;
               if (modeId === col.defaultModeId && val !== undefined && val !== null) resolvedTokensMap[v.name] = val;
+              if (val !== undefined && val !== null) byMode(col, modeId, v.name, val);
             }
           }
         }
@@ -1151,7 +1160,7 @@ handlers.get_variables = async function() {
   stalledVariableLookups.splice(0).forEach(function(label) {
     diagnostics.push({ message: "Figma did not answer " + label + " within 2s; value left unresolved" });
   });
-  return { schemaVersion: 2, collections: collections, resolvedTokens: resolvedTokensMap, diagnostics: diagnostics };
+  return { schemaVersion: 2, collections: collections, resolvedTokens: resolvedTokensMap, resolvedTokensByMode: resolvedTokensByMode, diagnostics: diagnostics };
 };
 
 handlers.get_variable_tokens = handlers.get_variables;

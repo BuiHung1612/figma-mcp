@@ -5,6 +5,9 @@ use super::server::{is_supported_read_operation, save_export_to_disk, save_expor
 use crate::bridge::BridgeHandle;
 use serde_json::{json, Value};
 
+/// Reads are fast in Rust; the cost is the agent's round trips, so one call may carry many.
+pub(super) const MAX_BATCH: usize = 30;
+
 fn clamp_limit(args: &Value, default: u64, max: u64) -> usize {
     args["limit"].as_u64().unwrap_or(default).clamp(1, max) as usize
 }
@@ -27,7 +30,23 @@ fn without(value: impl serde::Serialize, keys: &[&str]) -> Value {
     value
 }
 
+/// `nodeIds` (or `queries` for search_nodes) runs one operation over many targets in a single call,
+/// so the agent does not read frame after frame. inspect_node already takes `nodeIds` natively.
+fn fan_out(args: &Value) -> Option<Value> {
+    let op = args["operation"].as_str().filter(|o| !matches!(*o, "batch" | "inspect_node"))?;
+    let (key, single, list) = if let Some(l) = args["nodeIds"].as_array() { ("nodeIds", "nodeId", l) }
+        else if let Some(l) = args["queries"].as_array() { ("queries", "query", l) } else { return None };
+    let operations: Vec<Value> = list.iter().map(|target| {
+        let mut item = args.clone();
+        item.as_object_mut().map(|o| o.remove(key));
+        item[single] = target.clone();
+        item
+    }).collect();
+    Some(json!({"operation": "batch", "op": op, "operations": operations, "sessionId": args["sessionId"], "taskId": args["taskId"]}))
+}
+
 pub(super) async fn figma_read(bridge: BridgeHandle, args: Value) -> ToolResult {
+    let args = fan_out(&args).unwrap_or(args);
     let raw_operation = match args.get("operation")
         .or_else(|| args.get("op"))
         .or_else(|| args.get("action"))
@@ -40,8 +59,8 @@ pub(super) async fn figma_read(bridge: BridgeHandle, args: Value) -> ToolResult 
     // Calls the handler directly, never through the tab lock: re-taking a shared lock under a
     // queued writer would deadlock. Exports and refresh move the viewport, so they stay out.
     if raw_operation == "batch" {
-        let Some(items) = args["operations"].as_array().filter(|a| (1..=10).contains(&a.len())) else {
-            return ToolResult::error("batch needs 'operations': 1-10 figma_read argument objects");
+        let Some(items) = args["operations"].as_array().filter(|a| (1..=MAX_BATCH).contains(&a.len())) else {
+            return ToolResult::error(format!("batch needs 'operations' (1-{MAX_BATCH} figma_read argument objects), or nodeIds / queries with an operation"));
         };
         if let Some(bad) = items.iter().find_map(|i| i["operation"].as_str().filter(|o| matches!(*o, "batch" | "screenshot" | "export_image" | "export_svg" | "refresh" | "export_icons"))) {
             return ToolResult::error(format!("'{bad}' cannot run inside a batch; call it on its own"));
@@ -51,10 +70,10 @@ pub(super) async fn figma_read(bridge: BridgeHandle, args: Value) -> ToolResult 
             for key in ["sessionId", "taskId"] { if item.get(key).is_none() && args.get(key).is_some() { item[key] = args[key].clone(); } }
             let bridge = bridge.clone();
             async move {
-                let operation = item["operation"].clone();
+                let (operation, target) = (item["operation"].clone(), item.get("nodeId").or_else(|| item.get("query")).cloned().unwrap_or(Value::Null));
                 let result = Box::pin(figma_read(bridge, item)).await;
                 let text = result.content.iter().filter_map(|c| c.text.as_deref()).collect::<Vec<_>>().join("\n");
-                json!({"operation": operation, "ok": result.is_error != Some(true), "result": text})
+                json!({"operation": operation, "target": target, "ok": result.is_error != Some(true), "result": text})
             }
         });
         return ToolResult::text(json!({"results": futures_util::future::join_all(runs).await}).to_string());
@@ -767,6 +786,18 @@ pub(super) async fn figma_index(bridge: BridgeHandle, args: Value) -> ToolResult
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_ids_and_queries_fan_out_into_a_batch() {
+        let b = fan_out(&json!({"operation":"get_spec","mode":"outline","nodeIds":["1:1","1:2"],"sessionId":"s"})).unwrap();
+        let ops = b["operations"].as_array().unwrap();
+        assert_eq!((b["operation"].as_str(), ops.len()), (Some("batch"), 2));
+        assert!(ops[1]["nodeId"] == "1:2" && ops[1]["mode"] == "outline" && ops[1].get("nodeIds").is_none());
+        let q = fan_out(&json!({"operation":"search_nodes","queries":["Header","Footer"]})).unwrap();
+        assert_eq!(q["operations"][0]["query"], "Header");
+        assert!(fan_out(&json!({"operation":"inspect_node","nodeIds":["1:1"]})).is_none());
+        assert!(fan_out(&json!({"operation":"get_spec","nodeId":"1:1"})).is_none());
+    }
 
     #[test]
     fn limits_are_clamped_and_component_catalogue_is_capped() {

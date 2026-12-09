@@ -5,7 +5,7 @@ pub fn get_tools() -> Vec<ToolDefinition> {
     let mut tools = vec![
         ToolDefinition {
             name: "figma_status".to_string(),
-            description: "Check the Figma plugin connection, connected tabs (sessionId) and bridge stats. Call first. With `task`, reserve a frame for one AI task: task='start' + frameId returns a taskId to pass to every later call (writes are confined to that frame); task='end' + taskId releases it; task='list' shows reservations.".to_string(),
+            description: "Check the Figma plugin connection, plugin/server version, connected tabs (sessionId) and bridge stats. Call first; with several tabs open, pass the sessionId of the right file to every later call. `task` reserves a frame for one AI task: task='start' + frameId returns a taskId to pass to every later call (writes are confined to that frame); task='end' + taskId releases it; task='list' shows reservations. The reply also shows the current selection (ids, names, sizes) so 'this frame' needs no extra read.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -19,7 +19,15 @@ pub fn get_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "figma_read".to_string(),
-            description: "READ anything from Figma. Nodes: get_selection, read_nodes, inspect_node (one node: CSS, layout, tokens, typography; defaults to selection), get_spec, scan_design, get_css. Search (in-memory index): search_nodes, search_components, search_styles, search_variables, subtree, typography, index_status, refresh. Design system: rules (markdown rule sheet of tokens, text styles and components), get_styles, get_variables, get_tokens, get_local_components, get_component_map. Export: screenshot, export_image (png/jpg), export_svg — pass outputPath to save to disk. get_spec results include a MUST-CHECK list of icons, shadows and font weights: analyse every item, never skip small UI.".to_string(),
+            description: "READ anything from Figma; many reads run in ONE call (see 'Many nodes at once'). Never read frame after frame.
+
+To implement a design: get_spec mode='outline' on each frame (one line per layer: text styles, auto-layout gap/padding, fills, borders, radius, shadows, bound variable and text-style names; vectors pruned, repeats collapsed; 2-6k chars where mode='spec' gives 50k+). Its header is a MUST-CHECK list of icons (8-64px, with ids), shadows (exact CSS) and font weights, plus a '# MODES' line when variables resolve in a non-default mode. Check every item; zoomIcons=true saves 4x PNG crops of up to 12 icons; outputPath saves the outline to a file. mode='overview' (depth 2, section ids) is for discovery on large files, then 'spec'/'detail' per section; continue nextCursor with the same sessionId.
+
+VARIABLE MODES: one token can hold different numbers per mode (radius-8 is 8 in Website, 6 in Mobile). The number printed in outline/spec (r6(radius-8)) is the value resolved for that node's own mode: use it, never the Website value or a value guessed from the token name. get_variables returns values for every mode (valuesByMode) and resolvedTokensByMode; get_tokens with format exports one theme block per mode.
+
+MANY NODES AT ONCE: nodeIds=[...] runs any read operation over many nodes (e.g. {operation:'get_spec', mode:'outline', nodeIds:[every frame of a section]}); queries=[...] runs several search_nodes; operation='batch' + operations=[...] (max 30 argument objects) mixes different reads. Results come back as {results:[{operation, target, ok, result}]}; one failure does not stop the others. Exports, screenshot and refresh cannot be batched.
+
+Other operations. Nodes: get_selection, read_nodes (flat raw records; fields, expandInstances, includeHidden, names=true), inspect_node (CSS, layout, tokens, typography; defaults to selection; takes nodeIds), scan_design, get_css. Search (in-memory index): search_nodes, search_components, search_styles, search_variables, subtree, typography, index_status, refresh. Design system: rules, get_styles, get_variables, get_tokens, get_local_components, get_component_map. Export: screenshot (withAnnotations for numbered boxes), export_image (png/jpg), export_svg; outputPath saves to disk.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -54,7 +62,9 @@ pub fn get_tools() -> Vec<ToolDefinition> {
                     "includeComponents": { "type": "boolean", "description": "refresh: also index the component catalogue." },
                     "format": { "type": "string", "enum": ["png", "jpg"], "description": "export_image format (default png)." },
                     "scale": { "type": "number", "description": "screenshot (default 1) / export_image (default 2) scale." },
-                    "operations": { "type": "array", "maxItems": 10, "items": {"type": "object"}, "description": "operation=batch: up to 10 figma_read argument objects (no exports/refresh) run in parallel in one call; returns {results:[{operation, ok, result}]}." },
+                    "operations": { "type": "array", "maxItems": 30, "items": {"type": "object"}, "description": "operation=batch: up to 30 figma_read argument objects (no exports/refresh) run in parallel in one call; returns {results:[{operation, target, ok, result}]}." },
+                    "nodeIds": { "type": "array", "items": {"type": "string"}, "description": "Any read operation (get_spec, read_nodes, get_css, ...) over many nodes in ONE call, same other arguments, e.g. {operation:'get_spec', mode:'outline', nodeIds:[...]} for every frame of a section. Prefer this to one call per node." },
+                    "queries": { "type": "array", "items": {"type": "string"}, "description": "operation=search_nodes: several queries in one call." },
                     "zoomIcons": { "type": "boolean", "description": "get_spec mode=outline: also save 4x PNG crops of up to 12 icons and list their paths." },
                     "withAnnotations": { "type": "boolean", "description": "screenshot: numbered bounding-box overlays." },
                     "outputPath": { "type": "string", "description": "Save exports or the full get_spec scope to this file; returns the path. Absolute path." },
@@ -65,7 +75,7 @@ pub fn get_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "figma_write".to_string(),
-            description: "Run JavaScript that creates or modifies designs through the `figma` object (all calls return Promises; await them; return a value to get JSON back). figma.render(tree) draws a whole keyed tree in one call; also create/modify/delete/clone/batch, auto-layout, variables and text styles, components and variants, prototyping and icons. Keys are checked strictly, a failing call removes the nodes it created, and each call is one undo step. Call figma_docs first for the rules and API. Sandboxed: no require, fetch, fs or network.".to_string(),
+            description: "Run JavaScript that creates or modifies designs through the `figma` object (all calls return Promises; await them; return a value to get JSON back). figma.render(tree) draws a whole keyed tree (up to 500 nodes, ICON nodes included) in one call and returns {root, ids} mapping each key to a node id; figma.byKey(key) finds those nodes in later calls without re-reading the tree. Also create/modify/delete/clone/instantiate/detach, figma.batch([...]) for many ops in one call, auto-layout, variables (bind existing tokens, not hex) and text styles, components and variants, prototyping and icons (loadIcon('lucide:map-pin')). Keys are checked strictly (an unknown or misplaced key throws before anything changes), a failing call or batch removes the nodes it created, and each call is one undo step. To find or inspect existing nodes first, use figma_read with nodeIds/queries/batch instead of looping reads inside the script. Call figma_docs first for the rules and API. Sandboxed: no require, fetch, fs or network.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -83,7 +93,7 @@ pub fn get_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "figma_docs".to_string(),
-            description: "Design rules and API for figma_write. Call with no section before drawing (quick start + rules); load layout, api, tokens or icons when needed.".to_string(),
+            description: "Design rules and API for figma_write. Call with no section before drawing (quick start + rules); load layout (auto-layout, buttons, cards, mobile), api (create/modify/delete/clone/batch/render, pages, prototyping, reading nodes with figma_read), tokens (variables, multi-mode, text styles), icons or rules (spacing, radius, shadow, states) when needed.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -98,7 +108,7 @@ pub fn get_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "figma_prepare_design".to_string(),
-            description: "⭐ PRIMARY & MANDATORY FIRST STEP when user gives a Figma link or asks to build/update frontend code from Figma. Single-call All-In-One Grounding Pack: (1) Captures high-res visual screenshot, (2) Auto-exports all SVG icons directly into your project assets folder with generated import statements, (3) Reads visible text through expanded, paginated instances with explicit coverage, and (4) Maps existing codebase components. Call THIS tool first instead of raw figma_read to eliminate icon guessing and missing UI elements. only='assets' just exports SVG icons (iconDir) and raster images (imageDir) with an index.ts barrel; only='components' just lists codebase components and matches nodeId against them.".to_string(),
+            description: "PRIMARY first step when the user gives a Figma link or asks to build/update frontend code from Figma. One-call grounding pack: (1) high-res screenshot, (2) all SVG icons exported into your project assets folder with import statements, (3) visible text read through expanded, paginated instances with explicit coverage, (4) existing codebase components matched to the node. Its checklist and instruction tell you to match every icon, shadow and font weight exactly. Follow it with figma_read get_spec mode='outline' (nodeIds for several frames) to get the exact per-layer values, because resolvedColorTokens in this pack is the default mode only: a frame in a non-default mode (Mobile) can differ, so trust the numbers printed in the outline. only='assets' just exports SVG icons (iconDir) and raster images (imageDir) with an index.ts barrel; only='components' just lists codebase components and matches nodeId against them. outputPath saves the pack outside the context; detail='full' keeps colorPalette.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -129,7 +139,7 @@ pub fn get_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "figma_to_code".to_string(),
-            description: "Compile any Figma node (Frame, Component, Section, or selection) directly into clean, production-ready component code. Formats: 'react-tailwind' (default, React + Tailwind CSS), 'react-shadcn' (React + Shadcn/UI components & Radix), 'react-native' (React Native View/Text/TouchableOpacity), 'vue-tailwind' (Vue 3 SFC template + script setup), 'html' (plain HTML + Tailwind), 'swiftui' (SwiftUI VStack/HStack), 'clean-spec' (token-pruned AST for AI prompt context). Supports 'outputPath' to write directly to your codebase (e.g. 'src/components/UserProfileCard.tsx'). target='tokens' exports variables/styles as css (light/dark), tailwind, typescript, w3c or json (format). target='project' scaffolds a design system: globals.css, tailwind.config.ts and one component per local component; React component sets get variant props (skips existing files unless overwrite).".to_string(),
+            description: "Compile a Figma node (Frame, Component, Section or selection) into component code. Formats: 'react-tailwind' (default), 'react-shadcn' (Shadcn/UI + Radix), 'react-native', 'vue-tailwind' (Vue 3 SFC), 'html' (HTML + Tailwind), 'swiftui', 'clean-spec' (token-pruned AST for prompt context). outputPath writes straight into the codebase (e.g. 'src/components/UserProfileCard.tsx'); the result carries the same grounding pack with the MUST-CHECK instruction (resolve every icon, shadow and font weight). Numeric values (radius, spacing) are those of the node's own variable mode (radius-8 is 6 on a Mobile frame) and colours may come out as CSS variables of the default theme, so generate web and mobile frames separately and do not merge them by token name. target='tokens' exports variables/styles as css (one :root block plus a [data-theme=<mode>] block per extra mode such as Mobile or Dark), tailwind, typescript, w3c or json (format). target='project' scaffolds a design system: globals.css, tailwind.config.ts and one component per local component; React component sets get variant props (skips existing files unless overwrite). Always check the output with figma_verify_ui.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -175,7 +185,7 @@ pub fn get_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "figma_verify_ui".to_string(),
-            description: "Validate and compare actual rendered HTML/React UI styles and layout against Figma design specifications. Checks dimensions, padding, flex gap, colors, border-radius, box-shadow, font weight and typography (pass box-shadow in computedStyles), and lists Figma texts, icons and shadows missing from the render. Call with `selector` only to get a page script that measures everything; then pass its computedStyles and rendered back. returning an exact match percentage, specific discrepancies, and actionable CSS/Tailwind fixes.".to_string(),
+            description: "Compare the rendered HTML/React UI with the Figma node and return a match percentage, per-property discrepancies and CSS/Tailwind fixes. Checks dimensions, padding, gap, colors, border-radius, box-shadow (per layer: inset, x, y, blur, spread, color), font size/weight/family and text transform, using the values of the node's own variable mode (Mobile radius-8 = 6). Two-step flow: (1) call with `nodeId` + `selector` only and run the returned `measureSnippet` in the page (browser evaluate); (2) call again with the snippet's `computedStyles` and `rendered` {texts, iconCount, shadowCount}. `missing_in_render` then lists Figma texts (whole-word match), icons (8-64px) and shadows the page lacks. For mixed text give `computedStyles.segments` (one CSS object per run). Re-run after fixing until nothing is missing.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -201,7 +211,7 @@ pub fn get_tools() -> Vec<ToolDefinition> {
                     },
                     "selector": {
                         "type": "string",
-                        "description": "Target DOM selector inspected (optional context)."
+                        "description": "CSS selector of the rendered element. With selector and no computedStyles the reply is a measureSnippet to run in the page."
                     },
                     "sessionId": {
                         "type": "string",

@@ -428,6 +428,8 @@ Use `figma_read` with `operation: "get_spec"` instead of loading a full frame in
     TEXT "You search for “NAD+”" Inter 16/Medium lh24 #000000(Text/Neutral/black) style=Inter/Body 16px/Medium
     FRAME 'Shopping cart card' 370x83 row gap8 pad8 … = same layout as earlier: "GHK-Cu" "$99.99" "Add"
   ```
+- **Many nodes per call:** `nodeIds: [...]` on any read operation, `queries: [...]` on `search_nodes`, or `operation: "batch"` with up to 30 `operations`; results are labelled with their `target`.
+- **Variable modes:** a token can differ per mode (`radius-8`: Website 8, Mobile 6). The outline prints the value of the node's own mode (`r6(radius-8)`) and a `# MODES` line lists tokens resolved in a non-default mode; `get_variables` adds `resolvedTokensByMode`.
 - Read each section with `mode: "spec"`; `mode: "detail"` reads one node at depth 0. `fields` can select geometry/layout or content/text independently.
 - `maxBytes` defaults to 24000 raw node bytes per page. Continue `nextCursor` with the same `sessionId`, mode and optional byte budget. No records are dropped. A single large node, response metadata and resolved component references can exceed this target.
 - Exact repeated style bundles use `_compression.styles`; repeated node properties use `templates`. Decode template references first, then style references. Identity, topology, copy, geometry, variants and mixed text remain reconstructable. This is property sharing, not heuristic merging of visually similar subtrees.

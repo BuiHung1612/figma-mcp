@@ -53,7 +53,7 @@ pub fn details(data: &Value) -> Details {
         let Some(id) = node["id"].as_str() else { continue };
         let (ty, name) = (node["type"].as_str().unwrap_or(""), node["name"].as_str().unwrap_or(""));
         let nested = node["parentId"].as_str().is_some_and(|p| tree.nodes.contains_key(p) && tree.only_shapes(p));
-        if ty != "TEXT" && !SHAPES.contains(&ty) && !nested && tree.only_shapes(id) {
+        if ty != "TEXT" && !SHAPES.contains(&ty) && !nested && is_icon_size(node) && tree.only_shapes(id) {
             icons.push((id.to_string(), name.to_string(), size(node)));
         }
         let effects: Vec<Value> = node["effects"].as_array().into_iter().flatten()
@@ -65,6 +65,37 @@ pub fn details(data: &Value) -> Details {
     Details { icons, shadows }
 }
 
+/// Icons are small glyphs; logos, illustrations and 1px dividers made only of vectors are not.
+/// The page-side measureSnippet applies the same bounds.
+pub const ICON_MIN: f64 = 8.0;
+pub const ICON_MAX: f64 = 64.0;
+fn is_icon_size(node: &Value) -> bool {
+    let dim = |k: &str| node[k].as_f64().unwrap_or(0.0);
+    (ICON_MIN..=ICON_MAX).contains(&dim("width")) && (ICON_MIN..=ICON_MAX).contains(&dim("height"))
+}
+
+/// Variables resolved in a non-default mode (radius-8 is 8 on Website, 6 on Mobile): the token
+/// name alone does not give the number, so list name, value in use and the default value.
+fn mode_note(data: &Value) -> String {
+    fn walk(v: &Value, out: &mut std::collections::BTreeSet<String>) {
+        match v {
+            Value::Object(m) if m.contains_key("mode") && m.contains_key("name") => {
+                let plain = |x: &Value| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string());
+                let default = m.get("defaultValue").map(|d| format!(", default {}", plain(d))).unwrap_or_default();
+                out.insert(format!("{}={} in {}{default}", plain(&m["name"]), m.get("value").map(plain).unwrap_or("?".into()), plain(&m["mode"])));
+            }
+            Value::Object(m) => m.values().for_each(|x| walk(x, out)),
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut found = std::collections::BTreeSet::new();
+    for node in data["nodes"].as_array().into_iter().flatten() { walk(&node["boundVariables"], &mut found); }
+    if found.is_empty() { return String::new(); }
+    format!("# MODES: these tokens resolve to a non-default mode here. The number printed in the outline (r6(radius-8)) is the real value; never infer it from the token name or the Website value: {}\n",
+        found.into_iter().collect::<Vec<_>>().join("; "))
+}
+
 /// Counted from the data so the agent gets a concrete list (with ids) to resolve instead of a generic reminder.
 pub fn must_check(data: &Value) -> String {
     let mut weights = std::collections::BTreeMap::<&str, usize>::new();
@@ -73,11 +104,15 @@ pub fn must_check(data: &Value) -> String {
         for r in runs { *weights.entry(r["fontWeight"].as_str().unwrap_or("?")).or_default() += 1; }
     }
     let d = details(data);
-    let list = |items: &[(String, String, String)]| items.iter().take(30).map(|(id, name, v)| format!("{name} {v} id={id}")).collect::<Vec<_>>().join("; ");
+    let list = |items: &[(String, String, String)]| {
+        let mut text = items.iter().take(30).map(|(id, name, v)| format!("{name} {v} id={id}")).collect::<Vec<_>>().join("; ");
+        if items.len() > 30 { text.push_str(&format!("; (+{} more: every ICON line in the outline)", items.len() - 30)); }
+        text
+    };
     let weights: Vec<String> = weights.iter().map(|(w, c)| format!("{w}x{c}")).collect();
-    format!("# MUST-CHECK (small UI is where output goes wrong): icons={} shadows={} fontWeights=[{}]\n# icons: {}\n# shadows: {}\n\
+    format!("# MUST-CHECK (small UI is where output goes wrong): icons={} shadows={} fontWeights=[{}]\n# icons: {}\n# shadows: {}\n{}\
         # Reread every icon (export the real SVG, never a lookalike; zoomIcons:true saves 4x crops), every shadow (values above are exact) and every TEXT font/weight, then confirm each against the screenshot before coding. Too small to judge: export_image that id at scale 4.\n",
-        d.icons.len(), d.shadows.len(), weights.join(", "), list(&d.icons), list(&d.shadows))
+        d.icons.len(), d.shadows.len(), weights.join(", "), list(&d.icons), list(&d.shadows), mode_note(data))
 }
 
 impl Tree<'_> {
@@ -386,6 +421,37 @@ FRAME 'Screen' 402x874 col gap12(spacing/16) pad12,16,16,16 bg #ffffff
         let out = must_check(&data);
         assert!(out.contains("icons=1 shadows=1 fontWeights=[Boldx3, Regularx1]"), "{out}");
         assert!(out.contains("Search 24x24 id=i") && out.contains("Card 0px 4px 8px 0px") && out.contains("id=c"), "{out}");
+    }
+
+    #[test]
+    fn large_vectors_and_dividers_are_not_icons_and_nothing_is_cut_silently() {
+        let mut nodes = vec![
+            json!({"id":"logo","type":"FRAME","name":"logo","width":1095,"height":156}),
+            json!({"id":"lv","parentId":"logo","type":"VECTOR"}),
+            json!({"id":"div","type":"FRAME","name":"Divider","width":402,"height":1}),
+            json!({"id":"dv","parentId":"div","type":"VECTOR"}),
+            json!({"id":"ok","type":"INSTANCE","name":"Search","width":20,"height":20}),
+            json!({"id":"okv","parentId":"ok","type":"VECTOR"}),
+        ];
+        let out = must_check(&json!({"nodes": nodes.clone()}));
+        assert!(out.contains("icons=1") && out.contains("Search 20x20") && !out.contains("logo"), "{out}");
+        for i in 0..40 {
+            nodes.push(json!({"id":format!("i{i}"),"type":"INSTANCE","name":"I","width":16,"height":16}));
+            nodes.push(json!({"id":format!("v{i}"),"parentId":format!("i{i}"),"type":"VECTOR"}));
+        }
+        let out = must_check(&json!({"nodes": nodes}));
+        assert!(out.contains("icons=41") && out.contains("+11 more"), "{out}");
+    }
+
+    #[test]
+    fn non_default_mode_values_are_listed_with_the_default() {
+        let data = json!({"nodes":[
+            {"id":"a","type":"FRAME","cornerRadius":6,"boundVariables":{"topLeftRadius":{"id":"v","name":"radius-8","value":6,"mode":"Mobile","defaultValue":8}}},
+            {"id":"b","type":"FRAME","cornerRadius":8,"boundVariables":{"topLeftRadius":{"id":"v","name":"radius-8","value":8}}},
+        ]});
+        let out = must_check(&data);
+        assert!(out.contains("# MODES:") && out.contains("radius-8=6 in Mobile, default 8"), "{out}");
+        assert!(!must_check(&json!({"nodes":[{"id":"b","type":"FRAME"}]})).contains("# MODES"));
     }
 
     #[test]

@@ -232,7 +232,7 @@ async function buildVariableResolverMapAsync(forceRefresh) {
   }
   // Raw variables are kept so each node resolves with its own active mode
   // (node.resolvedVariableModes), not the collection default.
-  var map = { raw: {}, defaultModes: {} };
+  var map = { raw: {}, defaultModes: {}, modeNames: {} };
   try {
     if (typeof figma.variables !== "undefined" && typeof figma.variables.getLocalVariablesAsync === "function") {
       var vars = await figma.variables.getLocalVariablesAsync();
@@ -242,6 +242,7 @@ async function buildVariableResolverMapAsync(forceRefresh) {
       var collections = await figma.variables.getLocalVariableCollectionsAsync();
       for (var ci = 0; ci < collections.length; ci++) {
         map.defaultModes[collections[ci].id] = collections[ci].defaultModeId;
+        (collections[ci].modes || []).forEach(function(m) { map.modeNames[m.modeId] = m.name; });
       }
     }
   } catch(e) {}
@@ -268,7 +269,10 @@ async function ensureVariablesAsync(map, ids) {
         map.defaultModes[colId] = null;
         try {
           var col = await getVariableCollectionSafeAsync(colId);
-          if (col) map.defaultModes[colId] = col.defaultModeId;
+          if (col) {
+            map.defaultModes[colId] = col.defaultModeId;
+            (col.modes || []).forEach(function(m) { map.modeNames[m.modeId] = m.name; });
+          }
         } catch(e) {}
       }
     }
@@ -281,21 +285,35 @@ async function ensureVariablesAsync(map, ids) {
 }
 
 // Value of a variable in the consumer's active mode for its collection.
-function variableModeValue(map, v, modes) {
+function variableModeId(map, v, modes) {
   var vals = v.valuesByMode || {};
   var colId = v.variableCollectionId;
   var modeId = modes && modes[colId];
   if (modeId === undefined || !vals.hasOwnProperty(modeId)) modeId = map.defaultModes[colId];
   if (modeId === undefined || modeId === null || !vals.hasOwnProperty(modeId)) modeId = Object.keys(vals)[0];
-  return modeId === undefined ? undefined : vals[modeId];
+  return modeId;
+}
+
+function variableModeValue(map, v, modes) {
+  var modeId = variableModeId(map, v, modes);
+  return modeId === undefined ? undefined : (v.valuesByMode || {})[modeId];
 }
 
 // Resolve a bound variable for a node: { id, name, type, value?, aliasTarget?, primitiveName? }.
 // Synchronous — returns null when the variable is not in map.raw yet.
-function resolveBoundVariable(map, varId, modes) {
+function resolveBoundVariable(map, varId, modes, noDefault) {
   var v = map && map.raw[varId];
   if (!v) return null;
   var out = { id: varId, name: v.name, type: v.resolvedType };
+  // Same token name can hold different numbers per mode (radius-8: Website 8, Mobile 6).
+  // Report the mode when it is not the collection default, with the default value for contrast.
+  var usedMode = variableModeId(map, v, modes);
+  var defMode = map.defaultModes[v.variableCollectionId];
+  if (!noDefault && usedMode !== undefined && defMode && usedMode !== defMode) {
+    out.mode = map.modeNames[usedMode] || usedMode;
+    var base = resolveBoundVariable(map, varId, null, true);
+    if (base && base.value !== undefined) out.defaultValue = base.value;
+  }
   var cur = v, seen = {};
   for (var d = 0; d < 8 && cur && !seen[cur.id]; d++) {
     seen[cur.id] = true;
@@ -333,6 +351,7 @@ async function resolvePendingVariablesAsync(walkState) {
     e.name = res.name; e.type = res.type;
     if (res.value !== null && res.value !== undefined) e.value = res.value;
     if (res.aliasTarget) e.aliasTarget = res.aliasTarget;
+    if (res.mode) { e.mode = res.mode; if (res.defaultValue !== undefined) e.defaultValue = res.defaultValue; }
     if (pending[i].primary) applyBoundToken(pending[i].info, pending[i].key, res.name);
   }
   walkState.pendingVariables = [];
@@ -721,6 +740,7 @@ function extractDesignTree(node, depth, maxDepth, detailLevel, filterInvisible, 
               entry.name = vInfo.name; entry.type = vInfo.type;
               if (vInfo.value !== null && vInfo.value !== undefined) entry.value = vInfo.value;
               if (vInfo.aliasTarget) entry.aliasTarget = vInfo.aliasTarget;
+              if (vInfo.mode) { entry.mode = vInfo.mode; if (vInfo.defaultValue !== undefined) entry.defaultValue = vInfo.defaultValue; }
             }
             if (varMap && walkState && (!vInfo || vInfo.pending)) {
               if (!walkState.pendingVariables) walkState.pendingVariables = [];

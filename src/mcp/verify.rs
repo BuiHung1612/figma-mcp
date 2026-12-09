@@ -128,12 +128,14 @@ fn shadow_layers(css: &str) -> Option<Vec<(bool, [f64; 4], crate::mcp::color::Rg
 pub fn missing_in_render(figma_nodes: &Value, rendered: &Value) -> Vec<String> {
     let norm = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     let page: Vec<String> = rendered["texts"].as_array().into_iter().flatten().filter_map(Value::as_str).map(norm).collect();
-    let page_all = page.join(" ");
+    // Whole words only, so "sale" is not found inside "wholesale"; leaves joined by spaces still
+    // match a Figma text split across spans. ponytail: a leaf "Hello" + leaf "," misses "hello,"; loosen if noisy.
+    let page_all = format!(" {} ", page.join(" "));
     let mut gaps = Vec::new();
     for n in figma_nodes["nodes"].as_array().into_iter().flatten().filter(|n| n["type"] == "TEXT") {
         let runs = n["content"].as_str().into_iter().map(norm).filter(|t| !t.is_empty());
         for text in runs {
-            if !page.contains(&text) && !page_all.contains(&text) {
+            if !page.contains(&text) && !page_all.contains(&format!(" {text} ")) {
                 gaps.push(format!("Text missing in render: \"{}\" (node {})", text, n["id"].as_str().unwrap_or("?")));
             }
         }
@@ -521,12 +523,15 @@ mod tests {
             {"id":"c","type":"FRAME","name":"Card","effects":[{"type":"DROP_SHADOW","color":"#000000","offset":{"x":0,"y":2},"radius":4}]},
             {"id":"t1","parentId":"c","type":"TEXT","content":"Buy  now"},
             {"id":"t2","parentId":"c","type":"TEXT","content":"Sale"},
-            {"id":"i","parentId":"c","type":"INSTANCE","name":"Cart"},{"id":"v","parentId":"i","type":"VECTOR"},
+            {"id":"i","parentId":"c","type":"INSTANCE","name":"Cart","width":24,"height":24},{"id":"v","parentId":"i","type":"VECTOR"},
         ]});
         let gaps = missing_in_render(&nodes, &json!({"texts":["buy now"],"iconCount":0,"shadowCount":0}));
         assert!(gaps.iter().any(|g| g.contains("\"sale\"")) && !gaps.iter().any(|g| g.contains("buy now")), "{gaps:?}");
         assert!(gaps.iter().any(|g| g.starts_with("Rendered icons: 0")) && gaps.iter().any(|g| g.starts_with("Rendered shadows: 0")), "{gaps:?}");
         assert!(missing_in_render(&nodes, &json!({"texts":["Buy now","Sale"],"iconCount":1,"shadowCount":1})).is_empty());
+        let gaps = missing_in_render(&nodes, &json!({"texts":["Buy now","Wholesale prices"],"iconCount":1,"shadowCount":1}));
+        assert!(gaps.iter().any(|g| g.contains("\"sale\"")), "substring must not count as found: {gaps:?}");
+        assert!(missing_in_render(&nodes, &json!({"texts":["Buy","now","on sale"],"iconCount":1,"shadowCount":1})).is_empty());
     }
 
     #[test]

@@ -1,5 +1,17 @@
 # Changelog
 
+## [10.2.0] — 2026-12-09
+
+### Added
+- **Many nodes in one call.** `figma_read` takes `nodeIds` (any read operation, e.g. `get_spec mode:"outline"` over every frame of a section) and `queries` (`search_nodes`); `batch` now accepts up to 30 operations and labels each result with its `target`.
+- **Mode-aware tokens.** A variable resolved in a non-default mode (radius-8 is 8 on Website, 6 on Mobile) carries `mode` and `defaultValue`; MUST-CHECK lists them in a `# MODES` line. `get_variables` also returns `resolvedTokensByMode`.
+
+### Fixed
+- MUST-CHECK counted logos, dividers and large vectors as icons (now 8–64px only) and cut the list at 30 without saying so.
+- `measureSnippet` double-counted icon wrappers and counted large images; it now uses the same 8–64px bounds.
+- `missing_in_render` matched text as a substring ("sale" inside "wholesale"); it now matches whole words.
+- `get_spec zoomIcons` exported PNGs under the shared read lock; any call that exports or zooms now takes the tab exclusively, also inside a batch.
+
 ## [10.1.0] — 2026-12-08
 
 ### Added
