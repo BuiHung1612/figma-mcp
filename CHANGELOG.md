@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [10.3.0] — 2026-12-09
+
 ### Added
 - **`sharedDir`** (with an absolute `outputPath`): `tokens.css`, `fonts.css` and `assets/` (SVG/PNG, deduplicated by content) are written once and merged across calls; pages only link them, so a font or token is changed in one file. A frame page drops from ~370 KB to ~26 KB.
 - **Section-based background index.** The plugin scans the active page one top-level section at a time, to full depth with instances expanded (geometry, text, font family/size/weight, fill, component name, bound variable names), in 8 ms slices that yield to the UI and pause while an MCP or user operation is queued or running. An edit during a scan does not abort it: the section finishes and is scanned again once the document is quiet. New operations `index_refresh` (queues and returns at once; `id` re-scans one section) and `index_status`; progress shows in the plugin UI and in `figma_read index_status` (`index.coverage`, per-section state). Older plugins keep the depth-0 index.

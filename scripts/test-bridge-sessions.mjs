@@ -60,6 +60,7 @@ test('multiple tabs, reconnect ownership and independent frame tasks across MCP 
     });
   }
   const paused = deferred(), resume = deferred();
+  let tabBDocument = 'same-document';
   async function plugin(sid, existing) {
     const state = existing || {};
     if (!state.runtime) {
@@ -82,7 +83,9 @@ test('multiple tabs, reconnect ownership and independent frame tasks across MCP 
       };
       state.tail = Promise.resolve();
     }
-    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}&sessionId=${sid}&fileName=SameFile&documentId=same-document`);
+    // Tabs of one document share a tool lock (they would fight over one viewport); the independence checks below use two documents.
+    const doc = sid === 'tab-b' ? tabBDocument : 'same-document';
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}&sessionId=${sid}&fileName=SameFile&documentId=${doc}`);
     sockets.push(socket); state.socket = socket; latest.set(sid, state);
     socket.addEventListener('message', event => {
       const message = JSON.parse(event.data);
@@ -102,7 +105,7 @@ test('multiple tabs, reconnect ownership and independent frame tasks across MCP 
       });
     });
     await new Promise((resolve, reject) => { socket.addEventListener('open', resolve, { once: true }); socket.addEventListener('error', reject, { once: true }); });
-    socket.send(JSON.stringify({ type: 'runtime-capabilities', runtimeVersion: 'test', protocolVersion: 3, documentId: 'same-document', operations: Object.keys(state.runtime.handlers) }));
+    socket.send(JSON.stringify({ type: 'runtime-capabilities', runtimeVersion: 'test', protocolVersion: 3, documentId: doc, operations: Object.keys(state.runtime.handlers) }));
     return state;
   }
   const tabA = await plugin('tab-a'), tabB = await plugin('tab-b');
@@ -118,6 +121,10 @@ test('multiple tabs, reconnect ownership and independent frame tasks across MCP 
   const taskA = decode(ok(await first('figma_status', { task: 'start', sessionId: 'tab-a', frameId: 'frame-a' })));
   const collision = await second('figma_status', { task: 'start', sessionId: 'tab-b', frameId: 'frame-a' });
   assert.equal(collision.isError, true); assert.match(collision.content[0].text, /reserved/);
+  // From here the tabs belong to different documents: tabs of one document share a tool lock.
+  tabBDocument = 'other-document';
+  tabB.socket.send(JSON.stringify({ type: 'runtime-capabilities', runtimeVersion: 'test', protocolVersion: 3, documentId: tabBDocument, operations: Object.keys(tabB.runtime.handlers) }));
+  await delay(50);
   const taskB = decode(ok(await second('figma_status', { task: 'start', sessionId: 'tab-a', frameId: 'frame-b' })));
   const taskC = decode(ok(await rpc('figma_status', { task: 'start', sessionId: 'tab-b', frameId: 'frame-c' })));
   assert.equal(decode(ok(await first('figma_get_selection', { taskId: taskA.taskId }))).id, 'frame-a');
