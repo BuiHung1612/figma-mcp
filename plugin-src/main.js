@@ -121,7 +121,13 @@ function onSelectionChange() {
           var scanKey = selectedId + "@" + nodeRevision;
           if (scanKey === lastSelectionScanKey) return;
           lastSelectionScanKey = scanKey;
-          handlers.index_scan({ id: selectedId, deferComponents: true, silent: true }).catch(function() { lastSelectionScanKey = null; });
+          // The section holding the selection is scanned next; before sections exist, scan the node itself.
+          var selectedSection = indexSched.sections.size ? indexSectionOf(figma.currentPage.selection[0]) : null;
+          if (selectedSection && indexSched.sections.has(selectedSection.id)) {
+            if (indexSched.sections.get(selectedSection.id).state !== "done") indexQueueSection(selectedSection.id, { front: true });
+          } else {
+            handlers.index_scan({ id: selectedId, deferComponents: true, silent: true }).catch(function() { lastSelectionScanKey = null; });
+          }
         }
       }, 150);
     }
@@ -136,6 +142,8 @@ var docChangeTimer = null;
 var pendingChangedNodeIds = new Set();
 var pendingNodeChanges = new Map();
 var pendingPatchBaseRevision = null;
+var topLevelChangedPending = false;
+var componentsChangedPending = false;
 
 function onDocChange(event) {
   if (runtimeDisposed) return;
@@ -149,7 +157,7 @@ function onDocChange(event) {
     return;
   }
   if (pendingPatchBaseRevision === null) pendingPatchBaseRevision = baseRevision;
-  var ids = [], paths = {};
+  var ids = [], paths = {}, topLevelChanged = false, componentsChanged = false;
   changes.forEach(function(change) {
     var id = change.id || (change.node && change.node.id);
     if (!id) return;
@@ -159,6 +167,16 @@ function onDocChange(event) {
     while (ancestor && ancestor.type !== "PAGE") {
       paths[id].push(ancestor.id); ancestor = ancestor.parent;
     }
+    // The section the change is in: the last ancestor, or the node itself when it is top-level.
+    var topId = paths[id].length ? paths[id][paths[id].length - 1] : id;
+    if (!change.node || change.node.removed || change.type === "DELETE") {
+      if (indexSched.sections.has(id)) topLevelChanged = true;
+      indexNoteChange(topId, false);
+    } else if (change.type === "CREATE" && !paths[id].length) topLevelChanged = true;
+    else indexNoteChange(topId, false);
+    var changedType = change.node && change.node.type;
+    if ((changedType === "COMPONENT" || changedType === "COMPONENT_SET") && (change.type === "CREATE" || change.type === "DELETE" ||
+        !change.properties || change.properties.indexOf("name") !== -1 || change.properties.indexOf("description") !== -1)) componentsChanged = true;
     var previous = pendingNodeChanges.get(id);
     var type = change.type || "PROPERTY_CHANGE";
     var properties = change.properties || ["name", "x", "y", "width", "height", "visible", "characters"];
@@ -170,13 +188,15 @@ function onDocChange(event) {
       if (parent && parent.type !== "PAGE") ids.push(parent.id);
     }
   });
+  if (topLevelChanged) topLevelChangedPending = true;
+  if (componentsChanged) componentsChangedPending = true;
   figma.ui.postMessage({ type: "nodes-invalidated", pageId: figma.currentPage.id,
     baseRevision: baseRevision, revision: nodeRevision, ids: ids, paths: paths, reset: false });
   if (docChangeTimer) clearTimeout(docChangeTimer);
   var page = figma.currentPage;
   docChangeTimer = setTimeout(function() {
     if (figma.currentPage !== page) return;
-    var patches = [];
+    var patches = [], rescan = [];
     try {
       withInstanceVisibility(true, function() {
         pendingNodeChanges.forEach(function(change) {
@@ -192,9 +212,12 @@ function onDocChange(event) {
             var info = readNodeRecord(node, children, node.parent && node.parent.type !== "PAGE" ? node.parent.id : null, ["geometry"], opaque);
             if (node.type === "TEXT") info.content = node.characters;
             info.childrenLoaded = !opaque && !children.length;
-            patches.push({ kind: "create", node: info });
+            try { var createdFill = getFillHex(node); if (createdFill) info.fill = createdFill; } catch (e) {}
+            // A new instance's component name and bound variable names need a read; its section re-scans.
+            if (node.type === "INSTANCE") rescan.push(node);
+            patches.push({ kind: "create", node: info, path: indexAncestorPath(node) });
           } else {
-            var values = { indexDetail: "minimal" };
+            var values = { indexDetail: "minimal" }, needsRead = false;
             change.properties.forEach(function(key) {
               if (key === "parent") {
                 var opaque = node.type === "INSTANCE";
@@ -205,13 +228,27 @@ function onDocChange(event) {
               else if (key === "characters") values.content = node.characters;
               else if (key === "relativeTransform") copyNodeFields(node, values, ["x", "y", "rotation"]);
               else if (["name", "x", "y", "width", "height", "visible", "rotation", "opacity"].indexOf(key) !== -1) copyNodeFields(node, values, [key]);
+              else if (key === "fills") { try { values.fill = getFillHex(node) || null; } catch (e) {} }
+              else if (key === "fontSize" && typeof node.fontSize === "number") values.fontSize = node.fontSize;
+              else if (key === "fontName") {
+                try { var fontName = node.fontName; if (fontName && fontName.family) { values.fontFamily = fontName.family; values.fontWeight = fontName.style; } } catch (e) {}
+              }
+              // What a patch cannot express (component swap, variable bindings) re-scans the section.
+              else if (["boundVariables", "mainComponent", "componentProperties", "fillStyleId", "textStyleId", "overrides"].indexOf(key) !== -1) needsRead = true;
             });
-            patches.push({ kind: "update", id: change.id, values: values });
+            patches.push({ kind: "update", id: change.id, values: values, path: indexAncestorPath(node) });
+            if (needsRead) { patches.push({ kind: "invalidate", id: change.id, path: indexAncestorPath(node) }); rescan.push(node); }
           }
         });
       });
       figma.ui.postMessage({ type: "node-patch", pageId: page.id,
         baseRevision: pendingPatchBaseRevision, revision: nodeRevision, patches: patches });
+      rescan.forEach(function(changedNode) {
+        var top = changedNode && !changedNode.removed ? indexSectionOf(changedNode) : null;
+        if (top) indexNoteChange(top.id, true);
+      });
+      if (topLevelChangedPending) { topLevelChangedPending = false; indexSyncSections(); }
+      if (componentsChangedPending) { componentsChangedPending = false; indexSched.componentsWanted = true; indexKick(); }
     } catch (error) {
       figma.ui.postMessage({ type: "nodes-invalidated", pageId: page.id, revision: nodeRevision, ids: [], reset: true });
     }
@@ -271,6 +308,8 @@ async function publishIndex(deferComponents) {
   var scanResult = await handlers.index_scan({ deferComponents: deferComponents });
   // A scan for the previous page must not overwrite the newly active page.
   if (scanResult.pageId !== figma.currentPage.id) return;
+  // The page's top-level list is in; its sections now fill in the background.
+  indexSyncSections();
 }
 
 // Startup indexes the active page and tokens, deferring the file-wide component
@@ -343,7 +382,8 @@ async function handlePluginRequest(request) {
 
   if (request.type === "runtime-ready") {
     figma.ui.postMessage(sessionInfo());
-    publishIndex(true).catch(function() {});
+    // A new bridge session: the server marked every section stale, so all are scanned again.
+    publishIndex(true).then(function() { indexQueueAll(); }).catch(function() {});
     return;
   }
 
@@ -438,13 +478,17 @@ async function handlePluginRequest(request) {
   }
 
   if (request.type === "index-resync") {
-    try { await publishIndex(true); } catch (error) { figma.ui.postMessage({ type: "index-error", error: error.message }); }
+    try {
+      await publishIndex(true);
+      // The server may name sections it holds as dirty or stale; they go to the front of the queue.
+      (request.sections || []).forEach(function(sectionId) { indexQueueSection(sectionId, { front: true }); });
+    } catch (error) { figma.ui.postMessage({ type: "index-error", error: error.message }); }
     return;
   }
 
   // Handle manual reindex request from UI
   if (request.type === "manual-reindex") {
-    try { await publishIndex(false); } catch(error) { figma.ui.postMessage({ type: "index-error", error: error.message }); }
+    try { await publishIndex(false); indexQueueAll(); } catch(error) { figma.ui.postMessage({ type: "index-error", error: error.message }); }
     return;
   }
 
@@ -485,11 +529,28 @@ function requestWatchdogMs(request) {
 }
 
 var HUNG_GRACE_MS = 60000;
+
+// The bridge stamps each request with the epoch ms at which it gives up on it. A
+// request that waited in this queue (behind a stuck handler's grace period) past
+// that moment was already reported as failed to its caller, who may retry, so
+// running it now would duplicate it.
+function isExpiredRequest(request, now) {
+  return !!(request && request.operation && typeof request.deadline === "number" && (now || Date.now()) > request.deadline);
+}
+
 var pluginRequestTail = Promise.resolve();
 figma.ui.onmessage = function(request) {
   // A hot reload must not wait behind a stuck request: it is the way out of one.
   if (request && request.type === "EVAL_MAIN_CODE") return handlePluginRequest(request);
+  // A request waiting in this queue or running keeps the background indexer paused.
+  var counted = !!(request && request.operation && !/^index_/.test(request.operation));
+  if (counted) indexBusy(1);
   var result = pluginRequestTail.then(function() {
+    if (isExpiredRequest(request)) {
+      sendBridgeReply({ id: request.id, operation: request.operation, success: false,
+        error: "Request expired in the plugin queue after the bridge timed out; it was not run" });
+      return;
+    }
     return new Promise(function(resolve, reject) {
       var grace;
       // Past the bridge timeout the handler may still be mid-way through Figma API calls, so the
@@ -508,6 +569,7 @@ figma.ui.onmessage = function(request) {
     });
   });
   pluginRequestTail = result.catch(function() {});
+  if (counted) result.then(function() { indexBusy(-1); }, function() { indexBusy(-1); });
   return result;
 };
 

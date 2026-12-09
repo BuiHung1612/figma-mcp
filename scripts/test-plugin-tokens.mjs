@@ -535,7 +535,7 @@ test('startup subscribes to active-page changes without loading the whole file',
   r.__html__ = '<html>thin loader</html>';
   let reopenedUi = 0;
   r.figma.showUI = () => { reopenedUi++; };
-  vm.runInContext(readFileSync('plugin-src/main.js', 'utf8'), r);
+  vm.runInContext(readFileSync('plugin-src/index-scheduler.js', 'utf8') + readFileSync('plugin-src/main.js', 'utf8'), r);
   assert.equal(reopenedUi, 0, 'dynamic runtime must not replace the loader iframe');
   assert.ok(pageListener);
   assert.ok(events.has('stylechange'));
@@ -627,7 +627,7 @@ test('plugin tab IDs differ for the same document and request replay does not wr
     });
     r.setTimeout = () => 0; r.clearTimeout = () => {};
     r.validateTaskOperation = async (operation, params) => ({ operation, params });
-    vm.runInContext(readFileSync('plugin-src/main.js', 'utf8'), r);
+    vm.runInContext(readFileSync('plugin-src/index-scheduler.js', 'utf8') + readFileSync('plugin-src/main.js', 'utf8'), r);
     return r;
   }
   const first = boot(), second = boot();
@@ -743,7 +743,7 @@ test('hot reload removes old Figma listeners and timers before installing the ne
     clientStorage: { getAsync: async () => null }, ui: { postMessage: msg => messages.push(msg) },
     on: (event, fn) => { if (!events.has(event)) events.set(event, new Set()); events.get(event).add(fn); },
     off: (event, fn) => events.get(event)?.delete(fn) };
-  const main = readFileSync('plugin-src/main.js', 'utf8');
+  const main = readFileSync('plugin-src/index-scheduler.js', 'utf8') + readFileSync('plugin-src/main.js', 'utf8');
   const runtimes = [];
   for (let i = 0; i < 3; i++) {
     const r = runtime(figma);
@@ -1001,4 +1001,76 @@ test('a re-sent op is dropped while it runs and replayed by the runtime once ans
   delete ui.inFlightOps.a; // the runtime replied
   ui.dispatchToMain({ id: 'a', operation: 'modify' });
   assert.deepEqual(posted.at(-1), 'a', 'after the reply, a re-send reaches the runtime reply cache');
+});
+
+test('read_nodes resolves variable modes once per read, within a time budget, and says when it could not', async () => {
+  const col = { id: 'c', name: 'Radius', defaultModeId: 'm1', modes: [{ modeId: 'm1', name: 'Website' }, { modeId: 'm2', name: 'Mobile' }] };
+  const lib1 = { id: 'lib1', name: 'radius-8', resolvedType: 'FLOAT', variableCollectionId: 'c', valuesByMode: { m1: 8, m2: 6 } };
+  let lookups = 0, locals = 0;
+  const page = { id: '0:1', type: 'PAGE', name: 'P', children: [] };
+  const node = (id, variable) => ({ id, name: id, type: 'RECTANGLE', visible: true, width: 1, height: 1, parent: page,
+    boundVariables: { cornerRadius: { type: 'VARIABLE_ALIAS', id: variable } }, resolvedVariableModes: { c: 'm2' } });
+  const nodes = [node('n1', 'lib1'), node('n2', 'lib2'), node('n3', 'lib1'), node('n4', 'lib2')];
+  page.children = nodes;
+  const r = runtime({ root: { id: '0:0' }, currentPage: page, getNodeByIdAsync: async id => nodes.find(n => n.id === id) || null,
+    variables: { getLocalVariablesAsync: async () => { locals++; return []; }, getLocalVariableCollectionsAsync: async () => [],
+      getVariableByIdAsync: id => { lookups++; return id === 'lib1' ? Promise.resolve(lib1) : new Promise(() => {}); },
+      getVariableCollectionByIdAsync: async () => col } });
+  vm.runInContext('NODE_VARIABLE_BUDGET_MS = 150', r);
+  const started = Date.now();
+  const first = plain(await r.handlers.read_nodes({ fields: ['tokens'], limit: 2 }));
+  assert.ok(Date.now() - started < 1500, 'a stuck library variable must not stall the page for seconds');
+  assert.equal(first.modesUnresolved, true);
+  assert.deepEqual(first.nodes[0].boundVariables.cornerRadius, { type: 'VARIABLE_ALIAS', id: 'lib1', name: 'radius-8', mode: 'Mobile', value: 6, defaultValue: 8 });
+  const second = plain(await r.handlers.read_nodes({ cursor: first.nextCursor, limit: 2 }));
+  assert.equal(second.modesUnresolved, true, 'the flag stays on for the rest of the read');
+  assert.equal(second.nodes[0].boundVariables.cornerRadius.mode, 'Mobile');
+  assert.equal(locals, 1, 'the resolver map is built once per read, not per page');
+  assert.equal(lookups, 2, 'each library variable is looked up once per runtime, stuck ones included');
+  // Everything resolvable: no flag.
+  const clean = runtime({ root: { id: '0:0' }, currentPage: page, getNodeByIdAsync: async () => null,
+    variables: { getLocalVariablesAsync: async () => [lib1], getLocalVariableCollectionsAsync: async () => [col] } });
+  page.children = [nodes[0]];
+  assert.equal(plain(await clean.handlers.read_nodes({ fields: ['tokens'] })).modesUnresolved, undefined);
+});
+
+test('token names match the fixture shared with the Rust exporter, including marks and uncased scripts', () => {
+  const r = runtime();
+  const fixture = JSON.parse(readFileSync('tests/fixtures/token-names.json', 'utf8'));
+  for (const [input, expected] of fixture.sanitize) assert.equal(r.sanitizeTokenName(input), expected, JSON.stringify(input));
+  for (const c of fixture.cssNames) {
+    const vars = c.collections.flatMap((col, ci) => col.variables.map((name, vi) => ({ id: `${ci}:${vi}`, name, collectionName: col.name, key: `${col.name}/${name}` })));
+    const names = r.tokenCssNames(vars);
+    for (const v of vars) assert.equal(names[v.id], c.expect[v.key], v.key);
+  }
+});
+
+test('the fallback used when \\p{} is unsupported still keeps non-ASCII letters', () => {
+  const r = runtime();
+  vm.runInContext('tokenKeepRe = null', r);
+  for (const [input, expected] of JSON.parse(readFileSync('tests/fixtures/token-names.json', 'utf8')).sanitize) {
+    // Approximate by design: symbols such as circled letters and emoji may differ, letters must not.
+    if (/[\p{L}\p{N}\p{M}]/u.test(input) && !/[\p{S}]/u.test(input)) assert.equal(r.sanitizeTokenName(input), expected, input);
+  }
+});
+
+test('get_variables gives every variable the CSS name the export uses and keeps ambiguous colours by qualified name', async () => {
+  const cols = [
+    { id: 'c1', name: 'Brand', defaultModeId: 'm', modes: [{ modeId: 'm', name: 'Light' }], variableIds: ['v1', 'v3'] },
+    { id: 'c2', name: 'Theme', defaultModeId: 'n', modes: [{ modeId: 'n', name: 'Light' }], variableIds: ['v2'] },
+  ];
+  const red = { r: 1, g: 0, b: 0 }, blue = { r: 0, g: 0, b: 1 };
+  const variables = [
+    { id: 'v1', name: 'Primary', variableCollectionId: 'c1', resolvedType: 'COLOR', valuesByMode: { m: red } },
+    { id: 'v2', name: 'primary', variableCollectionId: 'c2', resolvedType: 'COLOR', valuesByMode: { n: blue } },
+    { id: 'v3', name: 'Accent/Main', variableCollectionId: 'c1', resolvedType: 'COLOR', valuesByMode: { m: red } },
+  ];
+  const r = runtime({ variables: { getLocalVariableCollectionsAsync: async () => cols, getLocalVariablesAsync: async () => variables,
+    getVariableByIdAsync: async id => variables.find(v => v.id === id), getVariableCollectionByIdAsync: async id => cols.find(c => c.id === id) } });
+  const out = plain(await r.handlers.get_variables());
+  assert.deepEqual(out.collections.flatMap(c => c.variables.map(v => v.cssName)), ['brand-primary', 'accent-main', 'theme-primary']);
+  assert.deepEqual(out.ambiguousTokens, ['Primary', 'primary']);
+  assert.equal(out.resolvedTokens.Primary, undefined);
+  assert.equal(out.resolvedTokens['Accent/Main'], '#ff0000');
+  assert.deepEqual(out.qualifiedTokens, { 'Brand/Primary': { value: '#ff0000', cssName: 'brand-primary' }, 'Theme/primary': { value: '#0000ff', cssName: 'theme-primary' } });
 });

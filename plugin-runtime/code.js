@@ -1079,6 +1079,44 @@ function effectsToCss(effects) {
   return { boxShadow: shadows.join(", "), filter: filters.join(" "), backdropFilter: backdrops.join(" ") };
 }
 
+// ─── Token CSS names ─────────────────────────────────────────────────────────
+// ONE naming rule for tokens, mirrored by sanitize_token_name / css_token_name in
+// src/mcp/tokens.rs; tests/fixtures/token-names.json is run through both sides.
+// A name is lower-cased, "/", " ", "_" and "." become "-", and only letters, digits and
+// marks (\p{L}\p{N}\p{M}) and "-" survive. A sanitized name defined by more than one
+// collection is prefixed with its collection name.
+var tokenKeepRe = null;
+try { tokenKeepRe = new RegExp("[\\p{L}\\p{N}\\p{M}]", "u"); } catch (e) {}
+function tokenKeepChar(ch) {
+  if (tokenKeepRe) return tokenKeepRe.test(ch);
+  var c = ch.codePointAt(0);
+  if (c < 128) return /[0-9A-Za-z]/.test(ch);
+  // No Unicode property escapes in this engine: keep every non-ASCII character that is not
+  // a space, punctuation or symbol block, so no letter of an uncased script is dropped.
+  return !((c >= 0xA0 && c <= 0xA9) || (c >= 0xAB && c <= 0xB4) || (c >= 0xB6 && c <= 0xB9) || (c >= 0xBB && c <= 0xBF) ||
+    c === 0xD7 || c === 0xF7 || (c >= 0x2000 && c <= 0x2BFF) || (c >= 0x3000 && c <= 0x303F) ||
+    (c >= 0xFE00 && c <= 0xFE0F) || (c >= 0x1F000 && c <= 0x1FAFF));
+}
+function sanitizeTokenName(name) {
+  var s = String(name).trim().replace(/[\/ _.]/g, "-"), out = "";
+  // for..of walks code points so astral letters are not split into surrogates.
+  for (var ch of s) { if (ch === "-" || tokenKeepChar(ch)) out += ch; }
+  return out.replace(/^-+|-+$/g, "").toLowerCase();
+}
+// variables: [{ id, name, collectionName }]; returns { variableId: cssName }.
+function tokenCssNames(variables) {
+  var seen = {}, names = {};
+  variables.forEach(function(v) {
+    var plain = sanitizeTokenName(v.name);
+    seen[plain] = (seen[plain] || 0) + 1;
+  });
+  variables.forEach(function(v) {
+    var plain = sanitizeTokenName(v.name);
+    names[v.id] = seen[plain] > 1 ? sanitizeTokenName(sanitizeTokenName(v.collectionName) + "-" + plain) : plain;
+  });
+  return names;
+}
+
 
 // ── plugin-src/read-helpers.js ──
 // ─── READ HELPERS ─────────────────────────────────────────────────────────────
@@ -1336,17 +1374,21 @@ async function buildVariableResolverMapAsync(forceRefresh) {
 
 // Fetch variables missing from map.raw (library variables) and every alias
 // target they reference, so resolveBoundVariable can run synchronously.
-async function ensureVariablesAsync(map, ids) {
-  if (!map || !figma.variables || typeof figma.variables.getVariableByIdAsync !== "function") return;
-  var queue = ids.slice(), guard = 0;
-  while (queue.length && guard++ < 2000) {
-    var id = queue.pop();
+// deadline (epoch ms, optional): stop fetching once it passes; returns false when ids were left unfetched.
+// Lookups run 16 at a time, so one that never settles (a library the file cannot reach) does not
+// hold up the variables behind it.
+async function ensureVariablesAsync(map, ids, deadline) {
+  if (!map || !figma.variables || typeof figma.variables.getVariableByIdAsync !== "function") return true;
+  var queue = ids.slice(), fetched = 0;
+  async function load(id) {
     var v = map.raw[id];
     if (!v) {
-      if (map.raw.hasOwnProperty(id)) continue;
+      if (map.raw.hasOwnProperty(id)) return;
+      // Marked as attempted before the lookup, so a stuck one is not retried by every later page.
+      map.raw[id] = null;
       try { v = await getVariableSafeAsync(id); } catch(e) { v = null; }
       map.raw[id] = v || null;
-      if (!v) continue;
+      if (!v) return;
       var colId = v.variableCollectionId;
       if (colId && map.defaultModes[colId] === undefined) {
         map.defaultModes[colId] = null;
@@ -1365,6 +1407,13 @@ async function ensureVariablesAsync(map, ids) {
       if (val && typeof val === "object" && val.type === "VARIABLE_ALIAS" && val.id && !map.raw.hasOwnProperty(val.id)) queue.push(val.id);
     }
   }
+  while (queue.length && fetched < 2000) {
+    if (deadline && Date.now() > deadline) return false;
+    var batch = queue.splice(0, 16);
+    fetched += batch.length;
+    await Promise.all(batch.map(load));
+  }
+  return !queue.length;
 }
 
 // Value of a variable in the consumer's active mode for its collection.
@@ -1428,16 +1477,22 @@ function resolveBoundVariable(map, varId, modes, noDefault) {
 // Outline path: read_nodes copies raw boundVariables ({type,id}). Replace each binding whose
 // resolved mode is not the collection default with a copy that carries name, value, mode and
 // defaultValue, so the outline can print its "# MODES" line. records: [{ info, modes }].
-async function enrichBoundVariableModes(records) {
-  if (!records.length) return;
-  var map = await buildVariableResolverMapAsync();
+// opts.map reuses the resolver map across the pages of one read; opts.budgetMs (default 3000)
+// caps the time spent fetching library variables. Returns { map, unresolved }: unresolved is true
+// when the budget ran out or a lookup failed, so a missing "mode" means "unknown", not "default".
+async function enrichBoundVariableModes(records, opts) {
+  var o = opts || {};
+  if (!records.length) return { map: o.map || null, unresolved: false };
+  var budgetMs = o.budgetMs || 3000, deadline = Date.now() + budgetMs;
+  var map = o.map || await settleWithin(buildVariableResolverMapAsync(), budgetMs, null);
+  if (!map) return { map: null, unresolved: true };
   var ids = {};
   records.forEach(function(r) {
     Object.keys(r.info.boundVariables).forEach(function(k) {
       [].concat(r.info.boundVariables[k]).forEach(function(b) { if (b && b.id) ids[b.id] = true; });
     });
   });
-  await ensureVariablesAsync(map, Object.keys(ids));
+  var unresolved = !(await settleWithin(ensureVariablesAsync(map, Object.keys(ids), deadline), budgetMs, false));
   records.forEach(function(r) {
     var enriched = {};
     Object.keys(r.info.boundVariables).forEach(function(k) {
@@ -1445,6 +1500,7 @@ async function enrichBoundVariableModes(records) {
       var list = [].concat(binding).map(function(b) {
         if (!b || !b.id) return b;
         var res = resolveBoundVariable(map, b.id, r.modes);
+        if (!res || res.pending) unresolved = true;
         if (!res || !res.mode) return b;
         var entry = { type: b.type, id: b.id, name: res.name, mode: res.mode };
         if (res.value !== undefined) entry.value = res.value;
@@ -1455,6 +1511,7 @@ async function enrichBoundVariableModes(records) {
     });
     r.info.boundVariables = enriched;
   });
+  return { map: map, unresolved: unresolved };
 }
 
 function nodeVariableModes(node) {
@@ -4761,15 +4818,25 @@ handlers.get_design_context = async function(params) {
     throw new Error(errMsg);
   }
 
-  // Build variable name lookup: variableId → name
+  // Build variable name lookup: variableId → name, and variableId → CSS custom property name
+  // (collection-prefixed when two collections define the same name, like the token export).
   // Use getLocalVariablesAsync (single call) instead of per-ID fetches — avoids O(n²) await loop
-  var varNameMap = {};
+  var varNameMap = {}, varCssMap = {};
   try {
     var localVars = await figma.variables.getLocalVariablesAsync();
+    var localCollectionNames = {};
+    try {
+      (await figma.variables.getLocalVariableCollectionsAsync()).forEach(function(c) { localCollectionNames[c.id] = c.name; });
+    } catch(e) {}
+    var cssInput = [];
     for (var lvi = 0; lvi < localVars.length; lvi++) {
       var lv = localVars[lvi];
-      if (lv) varNameMap[lv.id] = lv.name;
+      if (lv) {
+        varNameMap[lv.id] = lv.name;
+        cssInput.push({ id: lv.id, name: lv.name, collectionName: localCollectionNames[lv.variableCollectionId] || "" });
+      }
     }
+    varCssMap = tokenCssNames(cssInput);
   } catch(e) {}
 
   // Build style name lookup: styleId → name
@@ -4781,20 +4848,10 @@ handlers.get_design_context = async function(params) {
     tStyles.forEach(function(s) { styleNameMap[s.id] = s.name; });
   } catch(e) {}
 
-  // Same rule as sanitize_token_name in src/mcp/tokens.rs, so var(--x) here
-  // matches the custom properties figma_to_code target=tokens exports.
-  // Limitation: the Rust exporter may prepend a user-chosen prefix (prefix=) or a collection
-  // name for colliding names; this reader cannot know either, so var(--x) is exact only for
-  // an unprefixed export.
-  var keepChar;
-  try { var keepRe = new RegExp("[\\p{L}\\p{N}]", "u"); keepChar = function(ch) { return keepRe.test(ch); }; }
-  catch (e) { keepChar = function(ch) { return /[0-9]/.test(ch) || ch.toLowerCase() !== ch.toUpperCase(); }; }
-  function tokenCssName(name) {
-    var s = String(name).trim().replace(/[\/ _.]/g, "-"), out = "";
-    // for..of walks code points so astral letters are not split into surrogates.
-    for (var ch of s) { if (ch === "-" || keepChar(ch)) out += ch; }
-    return out.replace(/^-+|-+$/g, "").toLowerCase();
-  }
+  // Token names follow sanitizeTokenName / tokenCssNames (token-helpers.js), the rule of
+  // sanitize_token_name / css_token_name in src/mcp/tokens.rs. A user-chosen export prefix
+  // (prefix=) is the only thing this reader cannot know.
+  function tokenCssName(name) { return sanitizeTokenName(name); }
 
   // Resolve fill to token name or hex. Paint styles export as --color-<name>.
   function resolveFill(nd) {
@@ -4803,7 +4860,7 @@ handlers.get_design_context = async function(params) {
       if (nd.fillStyleId && styleNameMap[nd.fillStyleId]) return "var(--color-" + tokenCssName(styleNameMap[nd.fillStyleId]) + ")";
       if (nd.boundVariables && nd.boundVariables.fills) {
         var bvf = Array.isArray(nd.boundVariables.fills) ? nd.boundVariables.fills[nd.boundVariables.fills.length - 1] : nd.boundVariables.fills;
-        if (bvf && bvf.id && varNameMap[bvf.id]) return "var(--" + tokenCssName(varNameMap[bvf.id]) + ")";
+        if (bvf && bvf.id && varNameMap[bvf.id]) return "var(--" + (varCssMap[bvf.id] || tokenCssName(varNameMap[bvf.id])) + ")";
       }
       return getFillHex(nd);
     } catch(e) { return null; }
@@ -5144,6 +5201,7 @@ handlers.get_component_map = async function(params) {
 handlers.get_unmapped_components = async function(params) {
   var mapResult = await handlers.get_component_map(params);
   var allLocalComps = await handlers.get_local_components();
+  // A partial catalogue misses descriptions: report it instead of guessing "unmapped".
 
   // Build set of components that have descriptions (likely mapped)
   var described = new Set();
@@ -5165,7 +5223,10 @@ handlers.get_unmapped_components = async function(params) {
     totalUsed: mapResult.uniqueComponents.length,
     unmapped: unmapped.map(function(u) { return { name: u.name, count: u.count, suggestedImport: u.suggestedImport }; }),
     mapped: mapped.map(function(u) { return { name: u.name, count: u.count }; }),
-    hint: unmapped.length > 0
+    partialComponents: allLocalComps.partial || undefined,
+    hint: allLocalComps.partial
+      ? "The component catalogue was only partly scanned (" + allLocalComps.pagesScanned + " of " + allLocalComps.pagesTotal + " pages), so some listed components may have descriptions; use get_local_components fromPage:" + allLocalComps.nextPage + " to check."
+      : unmapped.length > 0
       ? "These " + unmapped.length + " components have no description. Add a code import path to each component's description in Figma (e.g. '@/components/Button') so get_component_map can suggest accurate imports."
       : "All components in this frame have descriptions — fully mapped.",
   };
@@ -5210,14 +5271,18 @@ handlers.get_styles = async function() {
 };
 
 // get_local_components — enhanced component listing with descriptions and properties
-handlers.get_local_components = async function() {
+handlers.get_local_components = async function(params) {
   var comps = [], sets = [];
+  // A partial answer names the page to continue from; pass it back as fromPage.
+  var firstPage = Math.max(0, (params && params.fromPage) | 0), resumePage = null;
   var pages = figma.root.children || [];
+  // toPage (exclusive) bounds the walk to a page range; the background indexer reads one at a time.
+  var lastPage = params && params.toPage ? Math.min(pages.length, params.toPage | 0) : pages.length;
   // loadAsync on every page can outlast the 60s operation timeout on a big file; stop at a
   // budget and return what was found, flagged partial, instead of timing out with nothing.
   var deadline = Date.now() + 40000, partial = false, pagesScanned = 0;
-  for (var pi = 0; pi < pages.length; pi++) {
-    if (Date.now() > deadline) { partial = true; break; }
+  for (var pi = firstPage; pi < lastPage; pi++) {
+    if (Date.now() > deadline) { partial = true; resumePage = pi; break; }
     var page = pages[pi];
     if (typeof page.loadAsync === "function") await page.loadAsync();
     pagesScanned++;
@@ -5239,7 +5304,7 @@ handlers.get_local_components = async function() {
       if (++visited % 100 === 0 || Date.now() - sliceStart >= 8) {
         await yieldToUI(0);
         sliceStart = Date.now();
-        if (Date.now() > deadline) { partial = true; break; }
+        if (Date.now() > deadline) { partial = true; resumePage = pi; break; }
       }
     }
     await yieldToUI(0);
@@ -5308,6 +5373,8 @@ handlers.get_local_components = async function() {
     partial: partial || undefined,
     pagesScanned: partial ? pagesScanned : undefined,
     pagesTotal: partial ? pages.length : undefined,
+    nextPage: partial ? resumePage : undefined,
+    fromPage: firstPage || undefined,
   };
 };
 
@@ -5371,9 +5438,10 @@ handlers.get_variables = async function() {
     var diagnostics = [];
     // Two collections may define the same bare name with different values; these maps are keyed
     // by bare name, so such names are dropped from every map and reported as ambiguousTokens.
-    var tokenOwner = {}, ambiguous = {};
+    var tokenOwner = {}, ambiguous = {}, defaultsByName = {};
     function putToken(target, scope, col, name, value) {
       var key = scope + "\u0000" + name;
+      if (scope === "") (defaultsByName[name] = defaultsByName[name] || []).push({ collectionId: col.id, collection: col.name, value: value });
       if (Object.prototype.hasOwnProperty.call(target, name)) {
         if (tokenOwner[key] !== col.id && JSON.stringify(target[name]) !== JSON.stringify(value)) ambiguous[name] = true;
         return;
@@ -5456,12 +5524,37 @@ handlers.get_variables = async function() {
   stalledVariableLookups.splice(0).forEach(function(label) {
     diagnostics.push({ message: "Figma did not answer " + label + " within 2s; value left unresolved" });
   });
+  // Every variable carries the CSS name the token export and get_design_context use.
+  var cssInput = [];
+  collections.forEach(function(c) { c.variables.forEach(function(v) { cssInput.push({ id: v.id, name: v.name, collectionName: c.name }); }); });
+  var cssNames = tokenCssNames(cssInput);
+  collections.forEach(function(c) { c.variables.forEach(function(v) { v.cssName = cssNames[v.id]; }); });
+  // "Primary" and "primary" are distinct keys here but one CSS property after sanitizing.
+  var rawBySanitized = {};
+  Object.keys(defaultsByName).forEach(function(raw) {
+    var clean = sanitizeTokenName(raw);
+    (rawBySanitized[clean] = rawBySanitized[clean] || []).push(raw);
+  });
+  Object.keys(rawBySanitized).forEach(function(clean) {
+    var raws = rawBySanitized[clean], distinct = {};
+    if (raws.length < 2) return;
+    raws.forEach(function(raw) { defaultsByName[raw].forEach(function(entry) { distinct[JSON.stringify(entry.value)] = true; }); });
+    if (Object.keys(distinct).length > 1) raws.forEach(function(raw) { ambiguous[raw] = true; });
+  });
   var ambiguousTokens = Object.keys(ambiguous).sort();
+  // A name two collections define differently has no bare-name entry; its values stay reachable
+  // by "Collection/name" so a palette built from resolvedTokens does not lose them.
+  var qualifiedTokens = {};
   ambiguousTokens.forEach(function(name) {
     delete resolvedTokensMap[name];
     for (var modeKey in resolvedTokensByMode) delete resolvedTokensByMode[modeKey][name];
+    (defaultsByName[name] || []).forEach(function(entry) {
+      var qualified = entry.collection + "/" + name;
+      var owner = cssInput.filter(function(v) { return v.name === name && v.collectionName === entry.collection; })[0];
+      qualifiedTokens[qualified] = { value: entry.value, cssName: owner ? cssNames[owner.id] : sanitizeTokenName(qualified) };
+    });
   });
-  return { schemaVersion: 2, collections: collections, resolvedTokens: resolvedTokensMap, resolvedTokensByMode: resolvedTokensByMode, ambiguousTokens: ambiguousTokens, diagnostics: diagnostics };
+  return { schemaVersion: 2, collections: collections, resolvedTokens: resolvedTokensMap, resolvedTokensByMode: resolvedTokensByMode, ambiguousTokens: ambiguousTokens, qualifiedTokens: qualifiedTokens, diagnostics: diagnostics };
 };
 
 handlers.get_variable_tokens = handlers.get_variables;
@@ -7057,6 +7150,8 @@ handlers.batch = async function(params) {
 var nodeRevision = 0;
 var nodeReadCursors = new Map();
 var nodeReadSequence = 0;
+// Time one read_nodes page may spend resolving library variable modes (a stuck lookup costs 2s).
+var NODE_VARIABLE_BUDGET_MS = 3000;
 var NODE_FIELDS = ["geometry", "content", "text", "style", "layout", "tokens", "component"];
 
 function copyNodeFields(node, target, keys) {
@@ -7222,7 +7317,15 @@ handlers.read_nodes = async function(params) {
   while (state.stack.length && state.stack[state.stack.length - 1].next >= state.stack[state.stack.length - 1].children.length) state.stack.pop();
   var componentResolution = instances.length ? await resolveInstanceComponents(instances) : null;
   if (state.pageId !== figma.currentPage.id || state.revision !== nodeRevision) throw new Error("Document changed during read; retry read_nodes");
-  if (boundRecords.length) { try { await enrichBoundVariableModes(boundRecords); } catch (e) {} }
+  // Variables resolve once per read (the map rides the cursor state), at most 3s per page; a
+  // read that could not resolve every mode says so instead of silently showing default modes.
+  if (boundRecords.length) {
+    try {
+      var enriched = await enrichBoundVariableModes(boundRecords, { map: state.variableMap, budgetMs: NODE_VARIABLE_BUDGET_MS });
+      if (enriched.map) state.variableMap = enriched.map;
+      if (enriched.unresolved) state.modesUnresolved = true;
+    } catch (e) { state.modesUnresolved = true; }
+  }
   var names = state.options.names ? await resolveReferenceNames(nodes) : undefined;
   var nextCursor = null;
   if (state.stack.length && state.visited < 50000) {
@@ -7234,7 +7337,8 @@ handlers.read_nodes = async function(params) {
   return { schemaVersion: 4, pageId: state.pageId, revision: state.revision, scope: state.options,
     nodes: nodes, nextCursor: nextCursor, complete: !state.stack.length, totalRead: state.visited,
     byteLimitReached: byteLimitReached, oversizedNode: maxBytes !== undefined && bytes > maxBytes,
-    budgetReached: state.stack.length > 0 && state.visited >= 50000, componentResolution: componentResolution, names: names };
+    budgetReached: state.stack.length > 0 && state.visited >= 50000, componentResolution: componentResolution, names: names,
+    modesUnresolved: state.modesUnresolved || undefined };
 };
 
 
@@ -7376,6 +7480,309 @@ async function validateTaskOperation(operation, params, taskId, depth) {
 }
 
 
+// ── plugin-src/index-scheduler.js ──
+// Background index: the active page is scanned one top-level section at a time, to full depth,
+// in small steps that yield to the UI and pause while an MCP/user operation is queued or running.
+// Rust merges each section's chunks into one page index (src/bridge/index.rs `Section`).
+var INDEX_SLICE_MS = 8;
+var INDEX_CHUNK_NODES = 500;
+var INDEX_SECTION_NODE_BUDGET = 50000;
+// A section changed by the user is re-scanned only after the document has been quiet this long.
+var INDEX_QUIET_MS = 3000;
+var INDEX_MAX_RETRIES = 3;
+var INDEX_LIGHT_BUDGET_MS = 3000;
+
+var indexSched = {
+  pageId: null,
+  sections: new Map(),   // id -> {id, name, type, state, touched, retries, notBefore, nodes}
+  queue: [],             // section ids, next first
+  loopRunning: false,
+  busy: 0,               // user/MCP requests queued or running (index_* operations excluded)
+  lastChange: 0,
+  seq: 0,
+  varNames: new Map(),
+  components: { state: "idle", done: 0, total: 0 },
+  componentsWanted: false
+};
+
+function indexBusy(delta) { indexSched.busy = Math.max(0, indexSched.busy + delta); }
+
+function indexPost(message) {
+  if (typeof runtimeDisposed !== "undefined" && runtimeDisposed) return;
+  if (figma.ui) figma.ui.postMessage(message);
+}
+
+function indexProgress(sectionId) {
+  var done = 0;
+  indexSched.sections.forEach(function(rec) { if (rec.state === "done") done++; });
+  var total = indexSched.sections.size;
+  indexPost({ type: "index-progress", stage: "sections", pageId: indexSched.pageId, done: done, total: total,
+    sectionId: sectionId || null, silent: false,
+    label: done >= total ? "Index ready" : "Indexing sections " + done + "/" + total });
+}
+
+// The sections of the active page are its top-level children. A different page starts a new list.
+function indexSyncSections() {
+  var page = figma.currentPage, sched = indexSched;
+  if (sched.pageId !== page.id) {
+    sched.pageId = page.id; sched.sections.clear(); sched.queue = []; sched.componentsWanted = true;
+  }
+  var present = {};
+  (page.children || []).forEach(function(child) {
+    present[child.id] = true;
+    var rec = sched.sections.get(child.id);
+    if (rec) { rec.name = child.name; rec.type = child.type; return; }
+    sched.sections.set(child.id, { id: child.id, name: child.name, type: child.type, state: "queued", touched: false, retries: 0, notBefore: 0, nodes: 0 });
+    sched.queue.push(child.id);
+  });
+  sched.sections.forEach(function(rec, id) { if (!present[id]) sched.sections.delete(id); });
+  sched.queue = sched.queue.filter(function(id) { return sched.sections.has(id); });
+  indexKick();
+}
+
+function indexQueueSection(id, opts) {
+  var sched = indexSched, rec = sched.sections.get(id);
+  if (!rec) return false;
+  opts = opts || {};
+  rec.notBefore = opts.afterQuiet ? Date.now() + INDEX_QUIET_MS : 0;
+  if (rec.state === "scanning") { rec.touched = true; return true; }
+  rec.state = "queued";
+  var at = sched.queue.indexOf(id);
+  if (at !== -1) sched.queue.splice(at, 1);
+  if (opts.front) sched.queue.unshift(id); else sched.queue.push(id);
+  indexKick();
+  return true;
+}
+
+function indexQueueAll() {
+  indexSyncSections();
+  indexSched.sections.forEach(function(rec, id) { indexQueueSection(id, {}); });
+  indexSched.componentsWanted = true;
+}
+
+// The top-level ancestor of a node (its section); null when it is not on the active page.
+function indexSectionOf(node) {
+  var cur = node;
+  while (cur && cur.parent && cur.parent.type !== "PAGE") cur = cur.parent;
+  return cur && cur.parent && cur.parent.type === "PAGE" ? cur : null;
+}
+
+function indexAncestorPath(node) {
+  var path = [], cur = node && !node.removed ? node.parent : null;
+  while (cur && cur.type !== "PAGE") { path.push(cur.id); cur = cur.parent; }
+  return path;
+}
+
+// A document change: a section being scanned will be re-scanned, and a changed one waits for quiet.
+function indexNoteChange(topId, needsRescan) {
+  var rec = indexSched.sections.get(topId);
+  indexSched.lastChange = Date.now();
+  if (!rec) return;
+  if (rec.state === "scanning") rec.touched = true;
+  else if (needsRescan) indexQueueSection(topId, { afterQuiet: true });
+}
+
+async function indexWaitIfBusy() {
+  while ((indexSched.busy > 0 || indexScanTask) && !(typeof runtimeDisposed !== "undefined" && runtimeDisposed)) await yieldToUI(40);
+}
+
+function indexKick() {
+  if (indexSched.loopRunning) return;
+  indexRunLoop().catch(function() {});
+}
+
+async function indexRunLoop() {
+  var sched = indexSched;
+  if (sched.loopRunning) return;
+  sched.loopRunning = true;
+  try {
+    while (!(typeof runtimeDisposed !== "undefined" && runtimeDisposed)) {
+      await indexWaitIfBusy();
+      var now = Date.now(), pick = -1;
+      for (var i = 0; i < sched.queue.length; i++) {
+        var rec = sched.sections.get(sched.queue[i]);
+        if (rec && rec.notBefore <= now && (rec.notBefore === 0 || now - sched.lastChange >= INDEX_QUIET_MS)) { pick = i; break; }
+      }
+      if (pick === -1) {
+        if (sched.queue.length) {
+          // Everything left waits for the document to go quiet: sleep until then instead of spinning.
+          var wake = Math.max(250, sched.lastChange + INDEX_QUIET_MS - now);
+          sched.queue.forEach(function(queued) { var r = sched.sections.get(queued); if (r && r.notBefore > now) wake = Math.max(wake, Math.min(r.notBefore - now, INDEX_QUIET_MS)); });
+          setTimeout(indexKick, wake);
+          break;
+        }
+        if (sched.componentsWanted && indexSched.pageId === figma.currentPage.id) { sched.componentsWanted = false; await indexScanComponents(); continue; }
+        break;
+      }
+      var id = sched.queue.splice(pick, 1)[0];
+      try { await indexScanSection(id); } catch (error) { /* reported as an abort inside */ }
+    }
+  } finally { sched.loopRunning = false; }
+}
+
+function indexCollectAliasIds(bound, out) {
+  if (!bound || typeof bound !== "object") return;
+  Object.keys(bound).forEach(function(key) {
+    [].concat(bound[key]).forEach(function(alias) { if (alias && typeof alias === "object" && alias.id) out.push(alias.id); });
+  });
+}
+
+// One lean record per node: geometry, content, the light style fields, and (resolved per chunk)
+// the instance's component and the bound variable names.
+function indexRecord(node, children, parentId, instances, varRefs) {
+  var info = readNodeRecord(node, children, parentId, ["geometry", "content"], false);
+  try { var fill = getFillHex(node); if (fill) info.fill = fill; } catch (e) {}
+  if (node.type === "TEXT") {
+    try {
+      var font = node.fontName;
+      if (font && typeof font === "object" && font.family) { info.fontFamily = font.family; info.fontWeight = font.style; }
+      if (typeof node.fontSize === "number") info.fontSize = node.fontSize;
+    } catch (e) {}
+  }
+  if (node.type === "INSTANCE") instances.push({ info: info, node: node });
+  try {
+    var ids = [];
+    indexCollectAliasIds(node.boundVariables, ids);
+    if (ids.length) varRefs.push({ info: info, ids: ids });
+  } catch (e) {}
+  return info;
+}
+
+async function indexResolveLight(instances, varRefs) {
+  var work = [];
+  for (var i = 0; i < instances.length; i += 50) {
+    work.push(Promise.all(instances.slice(i, i + 50).map(async function(entry) {
+      var main = await getMainComponentSafe(entry.node);
+      if (!main) return;
+      var described = describeMainComponent(main);
+      entry.info.componentName = described.componentSetName || described.componentName;
+      entry.info.componentId = described.componentId;
+    })));
+  }
+  var wanted = [];
+  varRefs.forEach(function(ref) { ref.ids.forEach(function(id) { if (!indexSched.varNames.has(id) && wanted.indexOf(id) === -1) wanted.push(id); }); });
+  for (var j = 0; j < wanted.length; j += 16) {
+    work.push(Promise.all(wanted.slice(j, j + 16).map(async function(id) {
+      var variable = await getVariableSafeAsync(id);
+      indexSched.varNames.set(id, variable && variable.name ? variable.name : null);
+    })));
+  }
+  await settleWithin(Promise.all(work), INDEX_LIGHT_BUDGET_MS, null);
+  varRefs.forEach(function(ref) {
+    var names = [];
+    ref.ids.forEach(function(id) { var name = indexSched.varNames.get(id); if (name && names.indexOf(name) === -1) names.push(name); });
+    if (names.length) ref.info.variables = names;
+  });
+}
+
+// Scan one section. It pauses (not aborts) while a user operation is queued or running, and an
+// edit that lands in it mid-scan marks it touched so it is scanned again once the document is quiet.
+async function indexScanSection(id) {
+  var sched = indexSched, rec = sched.sections.get(id);
+  if (!rec) return;
+  var page = figma.currentPage, root = await figma.getNodeByIdAsync(id);
+  if (!root || root.removed || !root.parent || root.parent.id !== page.id || page.id !== sched.pageId) {
+    sched.sections.delete(id);
+    return;
+  }
+  var scanId = "sec:" + (++sched.seq), revision = nodeRevision, startMs = Date.now();
+  rec.state = "scanning"; rec.touched = false;
+  function post(message) {
+    indexPost(Object.assign({ scanId: scanId, sectionId: id, pageId: page.id, revision: revision, silent: true }, message));
+  }
+  var stack = [{ node: root, parentId: null }], chunk = [], instances = [], varRefs = [], visited = 0, truncated = false;
+  async function flush() {
+    await indexResolveLight(instances, varRefs);
+    post({ type: "index-chunk", nodes: chunk });
+    chunk = []; instances = []; varRefs = [];
+  }
+  post({ type: "index-start", fileName: figma.root.name, startMs: startMs,
+    scope: { id: id, depth: 256, expandInstances: true, includeHidden: true } });
+  try {
+    while (stack.length) {
+      await indexWaitIfBusy();
+      if ((typeof runtimeDisposed !== "undefined" && runtimeDisposed) || figma.currentPage.id !== page.id) throw new Error("Page changed during indexing");
+      var sliceStart = Date.now();
+      withInstanceVisibility(true, function() {
+        while (stack.length && Date.now() - sliceStart < INDEX_SLICE_MS && chunk.length < INDEX_CHUNK_NODES) {
+          var item = stack.pop(), node = item.node;
+          if (!node || node.removed) continue;
+          if (visited >= INDEX_SECTION_NODE_BUDGET) { truncated = true; stack.length = 0; break; }
+          visited++;
+          var children = "children" in node && node.children ? node.children : [];
+          chunk.push(indexRecord(node, children, item.parentId, instances, varRefs));
+          for (var c = children.length - 1; c >= 0; c--) stack.push({ node: children[c], parentId: node.id });
+        }
+      });
+      if (chunk.length >= INDEX_CHUNK_NODES) await flush(); else await yieldToUI(0);
+    }
+    if (chunk.length) await flush();
+    post({ type: "index-update", fileName: figma.root.name, startMs: startMs,
+      data: { complete: !truncated, nodesTruncated: truncated, nodes: visited } });
+    rec.nodes = visited;
+    rec.state = "done";
+    if (rec.touched && rec.retries < INDEX_MAX_RETRIES) { rec.retries++; indexQueueSection(id, { afterQuiet: true }); }
+    else if (!rec.touched) rec.retries = 0;
+    indexProgress(id);
+  } catch (error) {
+    post({ type: "index-abort", error: error && error.message ? error.message : String(error), retry: false });
+    if (sched.sections.has(id) && figma.currentPage.id === page.id && rec.retries < INDEX_MAX_RETRIES) {
+      rec.retries++; indexQueueSection(id, { afterQuiet: true });
+    } else rec.state = "queued";
+  }
+}
+
+// The file-wide component catalogue, one page at a time so no single step approaches the
+// operation timeout and progress is visible; posted once complete (or flagged partial).
+async function indexScanComponents() {
+  var comps = indexSched.components, pages = figma.root.children || [], all = [], sets = [], seen = {}, partial = false;
+  var pageId = figma.currentPage.id;
+  comps.state = "running"; comps.done = 0; comps.total = pages.length;
+  for (var pi = 0; pi < pages.length; pi++) {
+    await indexWaitIfBusy();
+    if (typeof runtimeDisposed !== "undefined" && runtimeDisposed) return;
+    var part;
+    try { part = await handlers.get_local_components({ fromPage: pi, toPage: pi + 1 }); } catch (error) { partial = true; continue; }
+    if (part.partial) partial = true;
+    (part.components || []).forEach(function(c) { if (!seen[c.id]) { seen[c.id] = 1; all.push(c); } });
+    (part.componentSets || []).forEach(function(c) { if (!seen[c.id]) { seen[c.id] = 1; sets.push(c); } });
+    comps.done = pi + 1;
+    indexPost({ type: "index-progress", stage: "components", pageId: pageId, silent: false,
+      label: "Components: page " + comps.done + "/" + comps.total });
+    await yieldToUI(0);
+  }
+  comps.state = partial ? "partial" : "done";
+  var data = { components: all, componentSets: sets, total: all.length + sets.length };
+  if (partial) { data.partial = true; data.nextPage = 0; }
+  indexPost({ type: "index-components", pageId: pageId, silent: true, data: data });
+  indexProgress(null);
+}
+
+// Queue a re-scan of one section (the one holding `id`) or of every section; returns at once.
+handlers.index_refresh = async function(params) {
+  var p = params || {};
+  indexSyncSections();
+  if (p.id) {
+    var node = await figma.getNodeByIdAsync(p.id);
+    var section = node && !node.removed ? indexSectionOf(node) : null;
+    if (!section || !indexSched.sections.has(section.id)) throw new Error("Node " + p.id + " is not on the active page");
+    indexQueueSection(section.id, { front: true });
+    return { queued: [section.id], sections: indexSched.sections.size };
+  }
+  indexQueueAll();
+  if (p.components === true) indexSched.componentsWanted = true;
+  indexKick();
+  return { queued: Array.from(indexSched.sections.keys()), sections: indexSched.sections.size };
+};
+
+handlers.index_status = async function() {
+  var sched = indexSched, done = 0, scanning = null;
+  sched.sections.forEach(function(rec) { if (rec.state === "done") done++; if (rec.state === "scanning") scanning = rec.id; });
+  return { pageId: sched.pageId, sections: sched.sections.size, done: done, queued: sched.queue.length,
+    scanning: scanning, userBusy: sched.busy, components: sched.components };
+};
+
+
 // ── plugin-src/main.js ──
 // ─── PLUGIN ENTRY POINT ───────────────────────────────────────────────────────
 
@@ -7500,7 +7907,13 @@ function onSelectionChange() {
           var scanKey = selectedId + "@" + nodeRevision;
           if (scanKey === lastSelectionScanKey) return;
           lastSelectionScanKey = scanKey;
-          handlers.index_scan({ id: selectedId, deferComponents: true, silent: true }).catch(function() { lastSelectionScanKey = null; });
+          // The section holding the selection is scanned next; before sections exist, scan the node itself.
+          var selectedSection = indexSched.sections.size ? indexSectionOf(figma.currentPage.selection[0]) : null;
+          if (selectedSection && indexSched.sections.has(selectedSection.id)) {
+            if (indexSched.sections.get(selectedSection.id).state !== "done") indexQueueSection(selectedSection.id, { front: true });
+          } else {
+            handlers.index_scan({ id: selectedId, deferComponents: true, silent: true }).catch(function() { lastSelectionScanKey = null; });
+          }
         }
       }, 150);
     }
@@ -7515,6 +7928,8 @@ var docChangeTimer = null;
 var pendingChangedNodeIds = new Set();
 var pendingNodeChanges = new Map();
 var pendingPatchBaseRevision = null;
+var topLevelChangedPending = false;
+var componentsChangedPending = false;
 
 function onDocChange(event) {
   if (runtimeDisposed) return;
@@ -7528,7 +7943,7 @@ function onDocChange(event) {
     return;
   }
   if (pendingPatchBaseRevision === null) pendingPatchBaseRevision = baseRevision;
-  var ids = [], paths = {};
+  var ids = [], paths = {}, topLevelChanged = false, componentsChanged = false;
   changes.forEach(function(change) {
     var id = change.id || (change.node && change.node.id);
     if (!id) return;
@@ -7538,6 +7953,16 @@ function onDocChange(event) {
     while (ancestor && ancestor.type !== "PAGE") {
       paths[id].push(ancestor.id); ancestor = ancestor.parent;
     }
+    // The section the change is in: the last ancestor, or the node itself when it is top-level.
+    var topId = paths[id].length ? paths[id][paths[id].length - 1] : id;
+    if (!change.node || change.node.removed || change.type === "DELETE") {
+      if (indexSched.sections.has(id)) topLevelChanged = true;
+      indexNoteChange(topId, false);
+    } else if (change.type === "CREATE" && !paths[id].length) topLevelChanged = true;
+    else indexNoteChange(topId, false);
+    var changedType = change.node && change.node.type;
+    if ((changedType === "COMPONENT" || changedType === "COMPONENT_SET") && (change.type === "CREATE" || change.type === "DELETE" ||
+        !change.properties || change.properties.indexOf("name") !== -1 || change.properties.indexOf("description") !== -1)) componentsChanged = true;
     var previous = pendingNodeChanges.get(id);
     var type = change.type || "PROPERTY_CHANGE";
     var properties = change.properties || ["name", "x", "y", "width", "height", "visible", "characters"];
@@ -7549,13 +7974,15 @@ function onDocChange(event) {
       if (parent && parent.type !== "PAGE") ids.push(parent.id);
     }
   });
+  if (topLevelChanged) topLevelChangedPending = true;
+  if (componentsChanged) componentsChangedPending = true;
   figma.ui.postMessage({ type: "nodes-invalidated", pageId: figma.currentPage.id,
     baseRevision: baseRevision, revision: nodeRevision, ids: ids, paths: paths, reset: false });
   if (docChangeTimer) clearTimeout(docChangeTimer);
   var page = figma.currentPage;
   docChangeTimer = setTimeout(function() {
     if (figma.currentPage !== page) return;
-    var patches = [];
+    var patches = [], rescan = [];
     try {
       withInstanceVisibility(true, function() {
         pendingNodeChanges.forEach(function(change) {
@@ -7571,9 +7998,12 @@ function onDocChange(event) {
             var info = readNodeRecord(node, children, node.parent && node.parent.type !== "PAGE" ? node.parent.id : null, ["geometry"], opaque);
             if (node.type === "TEXT") info.content = node.characters;
             info.childrenLoaded = !opaque && !children.length;
-            patches.push({ kind: "create", node: info });
+            try { var createdFill = getFillHex(node); if (createdFill) info.fill = createdFill; } catch (e) {}
+            // A new instance's component name and bound variable names need a read; its section re-scans.
+            if (node.type === "INSTANCE") rescan.push(node);
+            patches.push({ kind: "create", node: info, path: indexAncestorPath(node) });
           } else {
-            var values = { indexDetail: "minimal" };
+            var values = { indexDetail: "minimal" }, needsRead = false;
             change.properties.forEach(function(key) {
               if (key === "parent") {
                 var opaque = node.type === "INSTANCE";
@@ -7584,13 +8014,27 @@ function onDocChange(event) {
               else if (key === "characters") values.content = node.characters;
               else if (key === "relativeTransform") copyNodeFields(node, values, ["x", "y", "rotation"]);
               else if (["name", "x", "y", "width", "height", "visible", "rotation", "opacity"].indexOf(key) !== -1) copyNodeFields(node, values, [key]);
+              else if (key === "fills") { try { values.fill = getFillHex(node) || null; } catch (e) {} }
+              else if (key === "fontSize" && typeof node.fontSize === "number") values.fontSize = node.fontSize;
+              else if (key === "fontName") {
+                try { var fontName = node.fontName; if (fontName && fontName.family) { values.fontFamily = fontName.family; values.fontWeight = fontName.style; } } catch (e) {}
+              }
+              // What a patch cannot express (component swap, variable bindings) re-scans the section.
+              else if (["boundVariables", "mainComponent", "componentProperties", "fillStyleId", "textStyleId", "overrides"].indexOf(key) !== -1) needsRead = true;
             });
-            patches.push({ kind: "update", id: change.id, values: values });
+            patches.push({ kind: "update", id: change.id, values: values, path: indexAncestorPath(node) });
+            if (needsRead) { patches.push({ kind: "invalidate", id: change.id, path: indexAncestorPath(node) }); rescan.push(node); }
           }
         });
       });
       figma.ui.postMessage({ type: "node-patch", pageId: page.id,
         baseRevision: pendingPatchBaseRevision, revision: nodeRevision, patches: patches });
+      rescan.forEach(function(changedNode) {
+        var top = changedNode && !changedNode.removed ? indexSectionOf(changedNode) : null;
+        if (top) indexNoteChange(top.id, true);
+      });
+      if (topLevelChangedPending) { topLevelChangedPending = false; indexSyncSections(); }
+      if (componentsChangedPending) { componentsChangedPending = false; indexSched.componentsWanted = true; indexKick(); }
     } catch (error) {
       figma.ui.postMessage({ type: "nodes-invalidated", pageId: page.id, revision: nodeRevision, ids: [], reset: true });
     }
@@ -7650,6 +8094,8 @@ async function publishIndex(deferComponents) {
   var scanResult = await handlers.index_scan({ deferComponents: deferComponents });
   // A scan for the previous page must not overwrite the newly active page.
   if (scanResult.pageId !== figma.currentPage.id) return;
+  // The page's top-level list is in; its sections now fill in the background.
+  indexSyncSections();
 }
 
 // Startup indexes the active page and tokens, deferring the file-wide component
@@ -7722,7 +8168,8 @@ async function handlePluginRequest(request) {
 
   if (request.type === "runtime-ready") {
     figma.ui.postMessage(sessionInfo());
-    publishIndex(true).catch(function() {});
+    // A new bridge session: the server marked every section stale, so all are scanned again.
+    publishIndex(true).then(function() { indexQueueAll(); }).catch(function() {});
     return;
   }
 
@@ -7817,13 +8264,17 @@ async function handlePluginRequest(request) {
   }
 
   if (request.type === "index-resync") {
-    try { await publishIndex(true); } catch (error) { figma.ui.postMessage({ type: "index-error", error: error.message }); }
+    try {
+      await publishIndex(true);
+      // The server may name sections it holds as dirty or stale; they go to the front of the queue.
+      (request.sections || []).forEach(function(sectionId) { indexQueueSection(sectionId, { front: true }); });
+    } catch (error) { figma.ui.postMessage({ type: "index-error", error: error.message }); }
     return;
   }
 
   // Handle manual reindex request from UI
   if (request.type === "manual-reindex") {
-    try { await publishIndex(false); } catch(error) { figma.ui.postMessage({ type: "index-error", error: error.message }); }
+    try { await publishIndex(false); indexQueueAll(); } catch(error) { figma.ui.postMessage({ type: "index-error", error: error.message }); }
     return;
   }
 
@@ -7864,11 +8315,28 @@ function requestWatchdogMs(request) {
 }
 
 var HUNG_GRACE_MS = 60000;
+
+// The bridge stamps each request with the epoch ms at which it gives up on it. A
+// request that waited in this queue (behind a stuck handler's grace period) past
+// that moment was already reported as failed to its caller, who may retry, so
+// running it now would duplicate it.
+function isExpiredRequest(request, now) {
+  return !!(request && request.operation && typeof request.deadline === "number" && (now || Date.now()) > request.deadline);
+}
+
 var pluginRequestTail = Promise.resolve();
 figma.ui.onmessage = function(request) {
   // A hot reload must not wait behind a stuck request: it is the way out of one.
   if (request && request.type === "EVAL_MAIN_CODE") return handlePluginRequest(request);
+  // A request waiting in this queue or running keeps the background indexer paused.
+  var counted = !!(request && request.operation && !/^index_/.test(request.operation));
+  if (counted) indexBusy(1);
   var result = pluginRequestTail.then(function() {
+    if (isExpiredRequest(request)) {
+      sendBridgeReply({ id: request.id, operation: request.operation, success: false,
+        error: "Request expired in the plugin queue after the bridge timed out; it was not run" });
+      return;
+    }
     return new Promise(function(resolve, reject) {
       var grace;
       // Past the bridge timeout the handler may still be mid-way through Figma API calls, so the
@@ -7887,6 +8355,7 @@ figma.ui.onmessage = function(request) {
     });
   });
   pluginRequestTail = result.catch(function() {});
+  if (counted) result.then(function() { indexBusy(-1); }, function() { indexBusy(-1); });
   return result;
 };
 

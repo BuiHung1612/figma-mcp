@@ -502,15 +502,25 @@ handlers.get_design_context = async function(params) {
     throw new Error(errMsg);
   }
 
-  // Build variable name lookup: variableId → name
+  // Build variable name lookup: variableId → name, and variableId → CSS custom property name
+  // (collection-prefixed when two collections define the same name, like the token export).
   // Use getLocalVariablesAsync (single call) instead of per-ID fetches — avoids O(n²) await loop
-  var varNameMap = {};
+  var varNameMap = {}, varCssMap = {};
   try {
     var localVars = await figma.variables.getLocalVariablesAsync();
+    var localCollectionNames = {};
+    try {
+      (await figma.variables.getLocalVariableCollectionsAsync()).forEach(function(c) { localCollectionNames[c.id] = c.name; });
+    } catch(e) {}
+    var cssInput = [];
     for (var lvi = 0; lvi < localVars.length; lvi++) {
       var lv = localVars[lvi];
-      if (lv) varNameMap[lv.id] = lv.name;
+      if (lv) {
+        varNameMap[lv.id] = lv.name;
+        cssInput.push({ id: lv.id, name: lv.name, collectionName: localCollectionNames[lv.variableCollectionId] || "" });
+      }
     }
+    varCssMap = tokenCssNames(cssInput);
   } catch(e) {}
 
   // Build style name lookup: styleId → name
@@ -522,20 +532,10 @@ handlers.get_design_context = async function(params) {
     tStyles.forEach(function(s) { styleNameMap[s.id] = s.name; });
   } catch(e) {}
 
-  // Same rule as sanitize_token_name in src/mcp/tokens.rs, so var(--x) here
-  // matches the custom properties figma_to_code target=tokens exports.
-  // Limitation: the Rust exporter may prepend a user-chosen prefix (prefix=) or a collection
-  // name for colliding names; this reader cannot know either, so var(--x) is exact only for
-  // an unprefixed export.
-  var keepChar;
-  try { var keepRe = new RegExp("[\\p{L}\\p{N}]", "u"); keepChar = function(ch) { return keepRe.test(ch); }; }
-  catch (e) { keepChar = function(ch) { return /[0-9]/.test(ch) || ch.toLowerCase() !== ch.toUpperCase(); }; }
-  function tokenCssName(name) {
-    var s = String(name).trim().replace(/[\/ _.]/g, "-"), out = "";
-    // for..of walks code points so astral letters are not split into surrogates.
-    for (var ch of s) { if (ch === "-" || keepChar(ch)) out += ch; }
-    return out.replace(/^-+|-+$/g, "").toLowerCase();
-  }
+  // Token names follow sanitizeTokenName / tokenCssNames (token-helpers.js), the rule of
+  // sanitize_token_name / css_token_name in src/mcp/tokens.rs. A user-chosen export prefix
+  // (prefix=) is the only thing this reader cannot know.
+  function tokenCssName(name) { return sanitizeTokenName(name); }
 
   // Resolve fill to token name or hex. Paint styles export as --color-<name>.
   function resolveFill(nd) {
@@ -544,7 +544,7 @@ handlers.get_design_context = async function(params) {
       if (nd.fillStyleId && styleNameMap[nd.fillStyleId]) return "var(--color-" + tokenCssName(styleNameMap[nd.fillStyleId]) + ")";
       if (nd.boundVariables && nd.boundVariables.fills) {
         var bvf = Array.isArray(nd.boundVariables.fills) ? nd.boundVariables.fills[nd.boundVariables.fills.length - 1] : nd.boundVariables.fills;
-        if (bvf && bvf.id && varNameMap[bvf.id]) return "var(--" + tokenCssName(varNameMap[bvf.id]) + ")";
+        if (bvf && bvf.id && varNameMap[bvf.id]) return "var(--" + (varCssMap[bvf.id] || tokenCssName(varNameMap[bvf.id])) + ")";
       }
       return getFillHex(nd);
     } catch(e) { return null; }
@@ -885,6 +885,7 @@ handlers.get_component_map = async function(params) {
 handlers.get_unmapped_components = async function(params) {
   var mapResult = await handlers.get_component_map(params);
   var allLocalComps = await handlers.get_local_components();
+  // A partial catalogue misses descriptions: report it instead of guessing "unmapped".
 
   // Build set of components that have descriptions (likely mapped)
   var described = new Set();
@@ -906,7 +907,10 @@ handlers.get_unmapped_components = async function(params) {
     totalUsed: mapResult.uniqueComponents.length,
     unmapped: unmapped.map(function(u) { return { name: u.name, count: u.count, suggestedImport: u.suggestedImport }; }),
     mapped: mapped.map(function(u) { return { name: u.name, count: u.count }; }),
-    hint: unmapped.length > 0
+    partialComponents: allLocalComps.partial || undefined,
+    hint: allLocalComps.partial
+      ? "The component catalogue was only partly scanned (" + allLocalComps.pagesScanned + " of " + allLocalComps.pagesTotal + " pages), so some listed components may have descriptions; use get_local_components fromPage:" + allLocalComps.nextPage + " to check."
+      : unmapped.length > 0
       ? "These " + unmapped.length + " components have no description. Add a code import path to each component's description in Figma (e.g. '@/components/Button') so get_component_map can suggest accurate imports."
       : "All components in this frame have descriptions — fully mapped.",
   };
@@ -951,14 +955,18 @@ handlers.get_styles = async function() {
 };
 
 // get_local_components — enhanced component listing with descriptions and properties
-handlers.get_local_components = async function() {
+handlers.get_local_components = async function(params) {
   var comps = [], sets = [];
+  // A partial answer names the page to continue from; pass it back as fromPage.
+  var firstPage = Math.max(0, (params && params.fromPage) | 0), resumePage = null;
   var pages = figma.root.children || [];
+  // toPage (exclusive) bounds the walk to a page range; the background indexer reads one at a time.
+  var lastPage = params && params.toPage ? Math.min(pages.length, params.toPage | 0) : pages.length;
   // loadAsync on every page can outlast the 60s operation timeout on a big file; stop at a
   // budget and return what was found, flagged partial, instead of timing out with nothing.
   var deadline = Date.now() + 40000, partial = false, pagesScanned = 0;
-  for (var pi = 0; pi < pages.length; pi++) {
-    if (Date.now() > deadline) { partial = true; break; }
+  for (var pi = firstPage; pi < lastPage; pi++) {
+    if (Date.now() > deadline) { partial = true; resumePage = pi; break; }
     var page = pages[pi];
     if (typeof page.loadAsync === "function") await page.loadAsync();
     pagesScanned++;
@@ -980,7 +988,7 @@ handlers.get_local_components = async function() {
       if (++visited % 100 === 0 || Date.now() - sliceStart >= 8) {
         await yieldToUI(0);
         sliceStart = Date.now();
-        if (Date.now() > deadline) { partial = true; break; }
+        if (Date.now() > deadline) { partial = true; resumePage = pi; break; }
       }
     }
     await yieldToUI(0);
@@ -1049,6 +1057,8 @@ handlers.get_local_components = async function() {
     partial: partial || undefined,
     pagesScanned: partial ? pagesScanned : undefined,
     pagesTotal: partial ? pages.length : undefined,
+    nextPage: partial ? resumePage : undefined,
+    fromPage: firstPage || undefined,
   };
 };
 
@@ -1112,9 +1122,10 @@ handlers.get_variables = async function() {
     var diagnostics = [];
     // Two collections may define the same bare name with different values; these maps are keyed
     // by bare name, so such names are dropped from every map and reported as ambiguousTokens.
-    var tokenOwner = {}, ambiguous = {};
+    var tokenOwner = {}, ambiguous = {}, defaultsByName = {};
     function putToken(target, scope, col, name, value) {
       var key = scope + "\u0000" + name;
+      if (scope === "") (defaultsByName[name] = defaultsByName[name] || []).push({ collectionId: col.id, collection: col.name, value: value });
       if (Object.prototype.hasOwnProperty.call(target, name)) {
         if (tokenOwner[key] !== col.id && JSON.stringify(target[name]) !== JSON.stringify(value)) ambiguous[name] = true;
         return;
@@ -1197,12 +1208,37 @@ handlers.get_variables = async function() {
   stalledVariableLookups.splice(0).forEach(function(label) {
     diagnostics.push({ message: "Figma did not answer " + label + " within 2s; value left unresolved" });
   });
+  // Every variable carries the CSS name the token export and get_design_context use.
+  var cssInput = [];
+  collections.forEach(function(c) { c.variables.forEach(function(v) { cssInput.push({ id: v.id, name: v.name, collectionName: c.name }); }); });
+  var cssNames = tokenCssNames(cssInput);
+  collections.forEach(function(c) { c.variables.forEach(function(v) { v.cssName = cssNames[v.id]; }); });
+  // "Primary" and "primary" are distinct keys here but one CSS property after sanitizing.
+  var rawBySanitized = {};
+  Object.keys(defaultsByName).forEach(function(raw) {
+    var clean = sanitizeTokenName(raw);
+    (rawBySanitized[clean] = rawBySanitized[clean] || []).push(raw);
+  });
+  Object.keys(rawBySanitized).forEach(function(clean) {
+    var raws = rawBySanitized[clean], distinct = {};
+    if (raws.length < 2) return;
+    raws.forEach(function(raw) { defaultsByName[raw].forEach(function(entry) { distinct[JSON.stringify(entry.value)] = true; }); });
+    if (Object.keys(distinct).length > 1) raws.forEach(function(raw) { ambiguous[raw] = true; });
+  });
   var ambiguousTokens = Object.keys(ambiguous).sort();
+  // A name two collections define differently has no bare-name entry; its values stay reachable
+  // by "Collection/name" so a palette built from resolvedTokens does not lose them.
+  var qualifiedTokens = {};
   ambiguousTokens.forEach(function(name) {
     delete resolvedTokensMap[name];
     for (var modeKey in resolvedTokensByMode) delete resolvedTokensByMode[modeKey][name];
+    (defaultsByName[name] || []).forEach(function(entry) {
+      var qualified = entry.collection + "/" + name;
+      var owner = cssInput.filter(function(v) { return v.name === name && v.collectionName === entry.collection; })[0];
+      qualifiedTokens[qualified] = { value: entry.value, cssName: owner ? cssNames[owner.id] : sanitizeTokenName(qualified) };
+    });
   });
-  return { schemaVersion: 2, collections: collections, resolvedTokens: resolvedTokensMap, resolvedTokensByMode: resolvedTokensByMode, ambiguousTokens: ambiguousTokens, diagnostics: diagnostics };
+  return { schemaVersion: 2, collections: collections, resolvedTokens: resolvedTokensMap, resolvedTokensByMode: resolvedTokensByMode, ambiguousTokens: ambiguousTokens, qualifiedTokens: qualifiedTokens, diagnostics: diagnostics };
 };
 
 handlers.get_variable_tokens = handlers.get_variables;

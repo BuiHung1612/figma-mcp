@@ -2,12 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+- **`sharedDir`** (with an absolute `outputPath`): `tokens.css`, `fonts.css` and `assets/` (SVG/PNG, deduplicated by content) are written once and merged across calls; pages only link them, so a font or token is changed in one file. A frame page drops from ~370 KB to ~26 KB.
+- **Section-based background index.** The plugin scans the active page one top-level section at a time, to full depth with instances expanded (geometry, text, font family/size/weight, fill, component name, bound variable names), in 8 ms slices that yield to the UI and pause while an MCP or user operation is queued or running. An edit during a scan does not abort it: the section finishes and is scanned again once the document is quiet. New operations `index_refresh` (queues and returns at once; `id` re-scans one section) and `index_status`; progress shows in the plugin UI and in `figma_read index_status` (`index.coverage`, per-section state). Older plugins keep the depth-0 index.
+- The component catalogue is collected one page at a time in the background (progress per page) instead of one 40 s stall, and is refreshed when a component is created, renamed or deleted.
+
 ### Changed
 - **`figma_to_code` is HTML-only** and now writes a complete page: real exported SVG/PNG assets, literal font fallbacks, `<br>` for Figma line breaks, centred max-width layers, 1px outlines, no `absolute`/`relative` clash.
 - **Tokens become CSS variables.** Colours, uniform radii, gaps and uniform padding bound to a token are `var(--token)`; a value that differs in the node's own variable mode points at a mode variable (`--radius-8--mobile`). Without a token table or a matching mode the literal stays.
-
-### Added
-- **`sharedDir`** (with an absolute `outputPath`): `tokens.css`, `fonts.css` and `assets/` (SVG/PNG, deduplicated by content) are written once and merged across calls; pages only link them, so a font or token is changed in one file. A frame page drops from ~370 KB to ~26 KB.
+- **Breaking:** `figma_to_code` no longer emits `react-shadcn`, `vue-tailwind`, `react-native`, `swiftui` or `clean-spec`; use `react-tailwind` or `html`. `target: "project"` supports those two as well.
+- The index keeps one entry per page and merges section scans into it instead of replacing it; the 50k node cap is a 300k total with an explicit `nodesTruncated`, bulk nodes no longer store a duplicate snapshot, and `text_style` is one merge shared by scans and patches (a rename no longer drops font info).
+- `figma_read refresh` re-queues the background scan and returns immediately with status (`nodeId` re-scans that section); an older plugin still runs the blocking scan.
 
 ### Fixed (figma_to_code)
 - Shared `tokens.css`/`fonts.css` merges no longer delete hand edits: the tool writes only a `/* figma_to_code:begin */ ... end */` block (one `:root`, one rule per `.ff-*`) and keeps every other byte; an old unmarked file is migrated leniently (multi-declaration lines too) and anything unrecognised is kept.
@@ -20,6 +25,8 @@
 - A childless TILE image no longer gets conflicting `bg-repeat bg-cover` classes.
 - Image scale modes FILL/FIT/TILE are honoured; a crop, transform, rotation or paint opacity that the original file cannot reproduce falls back to the rendered PNG (childless) or is listed in the head comment (layer with children).
 - With `sharedDir`, an image over 25 MB is left out with a note instead of failing the call, and the per-page token state is cleared even if generation panics.
+
+### Fixed
 - An image fill under other layers (a hero photo with text on it) was dropped; it is now exported as the original image and becomes that layer's background with its children kept.
 - A padding or radius token was applied to the whole box when only one side/corner was bound to it; the plugin now reports a padding/radius token only when every side/corner is bound to the same variable. The wrap row gap no longer takes the item-gap token.
 - Exported icons, logos and image tiles now carry `data-node-id` like every other layer.
@@ -29,12 +36,6 @@
 - Notes in the head comment cannot close it early; the tool description now matches behaviour (sharedDir, opacity/gradients/effects stay literal, masks only clip to the parent box).
 - A segment colour that is still a `var()` in multi-style text is dropped instead of emitting an undefined variable.
 - `framework: react-tailwind` is rejected for components (it is for target=project); `sharedDir` needs html.
-
-
-### Changed / Removed (breaking)
-- `figma_to_code` no longer emits `react-shadcn`, `vue-tailwind`, `react-native`, `swiftui` or `clean-spec`; use `react-tailwind` or `html`. `target: "project"` supports those two as well.
-
-### Fixed
 - One component set with duplicate variants ("Component set for node has existing errors") no longer fails reading every frame that uses it.
 - Batch and `nodeIds` fan-out route every item like a standalone call (subtree, typography, search_*, rules, index_status, inspect_node with `nodeIds`), run at most 6 at a time, ignore item-level `sessionId`/`taskId`, and write one file per node with `outputPath`. Exports and refresh cannot be batched.
 - Tab locks are per Figma document, so two tabs of one file no longer run together; `op`/`action`/`command` aliases and every exporting operation take the tab exclusively.
@@ -42,6 +43,18 @@
 - Token export: colliding names across collections are prefixed with the collection name, a collection without the requested mode falls back to its defaults (noted in diagnostics), and `get_variables` reports `ambiguousTokens` instead of keeping the last collection's value.
 - `export_assets` requires a `nodeId` or selection and caps traversal; `get_local_components` returns `partial: true` at a 40s budget; the plugin queue waits for a running handler.
 - `figma_verify_ui` counts text with `<br>`/inline children and knows Demi/Demi Bold/Book weights.
+- A request that waited in the plugin queue past the bridge timeout (behind a stuck handler's grace period) is answered with an error instead of run; the bridge stamps each request with a `deadline`, so a retried write is no longer duplicated.
+- A `get_local_components` scan cut at its 40s budget (`partial: true`) is no longer cached as the whole catalogue. It reports `nextPage` (continue with `fromPage`); `search_components`, `figma_read rules` and `scaffold` continue it and say `complete:false`/INCOMPLETE/`componentsPartial` when pages are still missing, and `get_unmapped_components` reports `partialComponents`.
+- Token CSS names are one rule on both sides: `get_design_context` emits the collection-prefixed `var(--brand-primary)` the token export declares when two collections define a name, a `collection` filter no longer changes the exported names, and `get_variables` returns each variable's `cssName`. `figma_prepare_design` keeps names two collections define differently by `Collection/name` (`qualifiedTokens`) instead of dropping them.
+- Token names with non-ASCII letters match between the plugin and the exporter: both keep letters, digits and combining marks (Devanagari viramas, Thai vowels) and drop symbols; before, the exporter dropped marks and the plugin's fallback dropped uncased scripts. A shared fixture (`tests/fixtures/token-names.json`) runs through both.
+- `figma_verify_ui` `measureSnippet` reads text through nested inline elements: `<p><span>a<br>b</span></p>` is "a b" (was "ab") and `x<a>link<br>more</a>y` is "xlink morey"; adjacent inline elements get a space only when the source has one.
+- `nodeIds`/`queries` fan-out file names never differ only by case (`Header`/`header` collided on case-insensitive filesystems).
+- A `get_spec` read saved with `outputPath` that the plugin cut at its 50000-node budget now returns `truncated: true` and the notice in the JSON, not only in the file.
+- `read_nodes` resolves variable modes once per read (the resolver map rides the cursor), fetches library variables 16 at a time, and spends at most 3s per page; when it could not resolve every mode it returns `modesUnresolved: true` (also in `coverage` and the outline header) instead of silently showing default modes.
+- The per-document tab lock no longer splits when the `documentId` arrives after the tab registered (a request in flight kept one lock while the next took another), and idle locks are pruned so tabs without a `documentId` do not leak an entry each.
+- `search_nodes` (both entry points) says `cached:true` only when every section in scope is scanned and clean. Otherwise it answers from the live tree with `cached:false`, `complete:false` and `coverage:{scannedSections,totalSections,dirtySections,staleSections,nodes}`; a failed live search returns the partial hits flagged `stale:true`. Results carry `pageId`, and a depth-0 page scan no longer claims completeness.
+- A change on another page, an instance-override id (`I12:3;45:6`) and a created/renamed/deleted component are no longer dropped by the index: other pages keep their own index, overrides mark their owning section for a re-scan, and component changes reopen the catalogue.
+- After a plugin reconnect every section is marked stale and the revision restarts at 0 (it was left at the old value, so the next patch forced a resync); stale data is still served, flagged, while it is re-scanned in the background. A tab that shows a different document (a Draft duplicated again) starts a fresh index.
 
 ## [10.2.0] — 2026-12-09
 

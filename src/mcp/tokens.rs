@@ -21,14 +21,25 @@ struct TokenSet {
     names: HashSet<String>,
 }
 
+/// ONE naming rule for tokens, mirrored by `sanitizeTokenName` in plugin-src/token-helpers.js
+/// (tests/fixtures/token-names.json runs through both). Lower-cased; `/`, space, `_` and `.`
+/// become `-`; only letters, digits and Unicode marks (`\p{L}\p{N}\p{M}`) and `-` survive.
+/// `char::is_alphanumeric` is not the same set: it drops marks such as Devanagari viramas and
+/// keeps circled letters.
 pub(crate) fn sanitize_token_name(name: &str) -> String {
-    name.trim()
-        .replace(['/', ' ', '_', '.'], "-")
-        .chars()
-        .filter(|c| c.is_alphanumeric() || *c == '-')
-        .collect::<String>()
-        .trim_matches('-')
-        .to_lowercase()
+    static DROP: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let drop = DROP.get_or_init(|| regex::Regex::new(r"[^\p{L}\p{N}\p{M}-]").unwrap());
+    let dashed = name.trim().replace(['/', ' ', '_', '.'], "-");
+    drop.replace_all(&dashed, "").trim_matches('-').to_lowercase()
+}
+
+/// The CSS custom property name of a variable: its sanitized name, prefixed with the sanitized
+/// collection name when `defined_in` (collections defining that sanitized name) is more than one.
+/// Mirrors `tokenCssNames` in plugin-src/token-helpers.js, so `var(--x)` from get_design_context
+/// is the property the token export declares.
+pub(crate) fn css_token_name(defined_in: usize, collection: &str, variable: &str) -> String {
+    let plain = sanitize_token_name(variable);
+    if defined_in > 1 { sanitize_token_name(&format!("{}-{plain}", sanitize_token_name(collection))) } else { plain }
 }
 
 fn font_weight(value: &Value) -> Result<u16, String> {
@@ -299,7 +310,9 @@ fn build_tokens(
         // pass `scopeCollections` so they prefix exactly like :root does.
         let in_scope = |col: &Value| !collection.is_some_and(|f| !col["name"].as_str().unwrap_or("").to_lowercase().contains(&f.to_lowercase()));
         let mut seen = BTreeMap::<String, usize>::new();
-        for col in vars["scopeCollections"].as_array().unwrap_or(cols).iter().filter(|c| in_scope(c)) {
+        // Counted over every collection, not just the filtered ones, so a name is the same
+        // whatever `collection` was asked for (and equals the one get_design_context emits).
+        for col in vars["scopeCollections"].as_array().unwrap_or(cols) {
             for var in col["variables"].as_array().into_iter().flatten() {
                 *seen.entry(sanitize_token_name(var["name"].as_str().unwrap_or(""))).or_default() += 1;
             }
@@ -327,12 +340,11 @@ fn build_tokens(
                 .ok_or("Collection is missing variables")?;
             for var in variables {
                 let name = var["name"].as_str().ok_or("Variable is missing name")?;
-                let plain = sanitize_token_name(name);
-                let clean = if seen.get(&plain).is_some_and(|n| *n > 1) {
-                    let prefixed = set.claim(&format!("{}-{plain}", sanitize_token_name(col["name"].as_str().unwrap_or(""))))?;
-                    set.diagnostics.push(format!("{name}: defined in several collections; exported as {prefixed}"));
-                    prefixed
-                } else { set.claim(name)? };
+                let defined_in = seen.get(&sanitize_token_name(name)).copied().unwrap_or(1);
+                let clean = set.claim(&css_token_name(defined_in, col["name"].as_str().unwrap_or(""), name))?;
+                if defined_in > 1 {
+                    set.diagnostics.push(format!("{name}: defined in several collections; exported as {clean}"));
+                }
                 let value = var
                     .get("values")
                     .or_else(|| var.get("valuesByMode"))
@@ -804,6 +816,39 @@ mod tests {
             .diagnostics
             .iter()
             .any(|d| d.contains("target width/height")));
+    }
+
+    /// The same fixture runs through plugin-src/token-helpers.js in scripts/test-plugin-tokens.mjs.
+    #[test]
+    fn token_names_match_the_shared_fixture_the_plugin_is_tested_against() {
+        let fixture: Value = serde_json::from_str(include_str!("../../tests/fixtures/token-names.json")).unwrap();
+        for pair in fixture["sanitize"].as_array().unwrap() {
+            assert_eq!(sanitize_token_name(pair[0].as_str().unwrap()), pair[1].as_str().unwrap(), "{pair}");
+        }
+        for case in fixture["cssNames"].as_array().unwrap() {
+            let mut seen = BTreeMap::<String, usize>::new();
+            for col in case["collections"].as_array().unwrap() {
+                for var in col["variables"].as_array().unwrap() { *seen.entry(sanitize_token_name(var.as_str().unwrap())).or_default() += 1; }
+            }
+            for col in case["collections"].as_array().unwrap() {
+                for var in col["variables"].as_array().unwrap() {
+                    let (c, v) = (col["name"].as_str().unwrap(), var.as_str().unwrap());
+                    let got = css_token_name(seen[&sanitize_token_name(v)], c, v);
+                    assert_eq!(got, case["expect"][format!("{c}/{v}")].as_str().unwrap(), "{c}/{v}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_collection_filter_does_not_change_exported_names() {
+        let vars = json!({"collections": [
+            {"name":"Brand","modes":[{"id":"a1","name":"Light"}],"defaultModeId":"a1","variables":[
+                {"name":"Primary","resolvedType":"COLOR","values":{"a1":"#111111"}}]},
+            {"name":"Theme","modes":[{"id":"b1","name":"Light"}],"defaultModeId":"b1","variables":[
+                {"name":"primary","resolvedType":"COLOR","values":{"b1":"#555555"}}]}]});
+        let only_brand = generate_tokens(&json!({}), &vars, "css", Some("Brand"), None, None).unwrap();
+        assert!(only_brand.contains("--brand-primary: #111111;") && !only_brand.contains("--theme-primary"), "{only_brand}");
     }
 
     #[test]

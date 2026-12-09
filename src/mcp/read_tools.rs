@@ -24,6 +24,45 @@ fn cap_components(data: &mut Value, limit: usize) {
     if truncated { data["truncated"] = json!(true); }
 }
 
+/// Appends the entries of a continuation page that the first scan lacks and adopts its partial state.
+fn merge_components(data: &mut Value, more: Value) {
+    for key in ["components", "componentSets"] {
+        let known: std::collections::HashSet<String> = data[key].as_array().into_iter().flatten()
+            .filter_map(|c| c["id"].as_str().map(str::to_owned)).collect();
+        let fresh: Vec<Value> = more[key].as_array().into_iter().flatten()
+            .filter(|c| c["id"].as_str().is_none_or(|id| !known.contains(id))).cloned().collect();
+        if let Some(list) = data[key].as_array_mut() { list.extend(fresh); }
+    }
+    let total = ["components", "componentSets"].iter().map(|k| data[*k].as_array().map_or(0, Vec::len)).sum::<usize>();
+    data["total"] = json!(total);
+    for key in ["partial", "nextPage", "pagesScanned", "pagesTotal"] {
+        match more.get(key) { Some(v) => data[key] = v.clone(), None => { data.as_object_mut().map(|o| o.remove(key)); } }
+    }
+    if data["partial"] == true { data["pagesScanned"] = data["nextPage"].clone(); }
+}
+
+/// The component catalogue. A scan that hit the plugin's time budget is continued from its
+/// `nextPage` (two more rounds at most); what is still missing stays flagged `partial: true`.
+pub(super) async fn fetch_components(bridge: &BridgeHandle, session_id: Option<&str>) -> Result<Value, String> {
+    let mut data = bridge.send_operation("get_local_components", json!({}), session_id).await?;
+    for _ in 0..2 {
+        let Some(next) = data["nextPage"].as_u64().filter(|_| data["partial"] == true) else { break };
+        let more = bridge.send_operation("get_local_components", json!({"fromPage": next}), session_id).await?;
+        merge_components(&mut data, more);
+    }
+    Ok(data)
+}
+
+/// A partial catalogue must not read as "no such component".
+fn mark_component_coverage(data: &mut Value) {
+    let partial = data["partial"] == true;
+    data["complete"] = json!(!partial);
+    if partial {
+        data["hint"] = json!(format!("Only {} of {} pages were scanned; a component not listed may still exist. Call get_local_components with fromPage:{} to continue.",
+            data["pagesScanned"], data["pagesTotal"], data["nextPage"]));
+    }
+}
+
 fn without(value: impl serde::Serialize, keys: &[&str]) -> Value {
     let mut value = serde_json::to_value(value).unwrap_or_default();
     if let Some(obj) = value.as_object_mut() { for key in keys { obj.remove(*key); } }
@@ -35,7 +74,10 @@ fn without(value: impl serde::Serialize, keys: &[&str]) -> Value {
 fn target_path(path: &str, target: &Value, taken: &mut std::collections::HashSet<String>) -> String {
     let raw = target.as_str().unwrap_or("item");
     let mut safe: String = raw.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).take(40).collect();
-    if !taken.insert(safe.clone()) { safe = format!("{safe}-{}", taken.len()); taken.insert(safe.clone()); }
+    // Compared lower-cased: `Header` and `header` are one file on a case-insensitive filesystem.
+    let base = safe.clone();
+    let mut n = taken.len();
+    while !taken.insert(safe.to_lowercase()) { n += 1; safe = format!("{base}-{n}"); }
     let p = std::path::Path::new(path);
     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
     let name = match p.extension().and_then(|e| e.to_str()) { Some(ext) => format!("{stem}-{safe}.{ext}"), None => format!("{stem}-{safe}") };
@@ -170,27 +212,10 @@ pub(super) async fn figma_read(bridge: BridgeHandle, args: Value) -> ToolResult 
         let query = args["query"].as_str().unwrap_or("");
         let node_type = args.get("type").or_else(|| args.get("nodeType")).and_then(Value::as_str);
         let limit = clamp_limit(&args, 30, 100);
-        let stats = bridge.get_index_stats(session_id).await;
-        let indexed_complete = stats.as_ref().is_some_and(|stats| stats.complete);
-        // The index cannot scope to a subtree and may not cover a frame yet, so a
-        // nodeId search, or an empty answer from a partial index, walks the live tree.
-        let results = if op_params.get("id").is_some() { None } else { bridge.search_index_nodes(session_id, query, node_type, limit).await };
-        let nodes: Vec<Value> = results.unwrap_or_default().iter().map(|n| n.search_summary()).collect();
-        if op_params.get("id").is_some() || (nodes.is_empty() && !indexed_complete) {
-            let mut live = json!({"limit": limit, "includeHidden": args["includeHidden"].as_bool().unwrap_or(false)});
-            if let Some(id) = op_params.get("id") { live["id"] = id.clone(); }
-            if !query.is_empty() { live["query"] = json!(query); }
-            if let Some(t) = node_type { live["type"] = json!(t); }
-            // An older plugin without live search keeps the cached answer below.
-            if let Ok(data) = bridge.send_operation("search_nodes", live, session_id).await {
-                return ToolResult::text(json!({"query":query,"nodes":data["results"],"count":data["total"],
-                    "cached":false,"complete":!data["truncated"].as_bool().unwrap_or(false)}).to_string());
-            }
-        }
-        return ToolResult::text(json!({"query":query,"nodes":nodes,"count":nodes.len(),
-            "cached":true,"scope":stats.as_ref().map(|stats| &stats.scopes),
-            "complete":stats.as_ref().is_some_and(|stats| stats.complete),
-            "hint":"Search covers indexed scopes; refresh nodeId to expand a frame."}).to_string());
+        let mut reply = search_nodes_answer(&bridge, session_id, query, node_type, limit,
+            args["includeHidden"].as_bool().unwrap_or(false), op_params.get("id")).await;
+        reply["query"] = json!(query);
+        return ToolResult::text(reply.to_string());
     }
 
 
@@ -215,18 +240,6 @@ pub(super) async fn figma_read(bridge: BridgeHandle, args: Value) -> ToolResult 
                                 data["cached"] = json!(true);
                                 return ToolResult::text(serde_json::to_string(&data).unwrap_or_default());
                             }
-                        } else if operation == "search_nodes" {
-                            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                            let t = args.get("type").and_then(|v| v.as_str());
-                            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(30) as usize;
-                            let matches = idx.search_nodes(q, t, limit);
-                            let res = json!({
-                                "cached": true,
-                                "query": q,
-                                "count": matches.len(),
-                                "nodes": matches
-                            });
-                            return ToolResult::text(serde_json::to_string(&res).unwrap_or_default());
                         } else if operation == "get_node_detail" {
                             let node_id = args.get("nodeId").or_else(|| args.get("id")).and_then(|v| v.as_str());
                             let node_name = args.get("nodeName").or_else(|| args.get("name")).and_then(|v| v.as_str());
@@ -479,7 +492,7 @@ pub(super) async fn figma_rules(bridge: BridgeHandle, args: Value) -> ToolResult
 
     let styles_fut = bridge.send_operation("get_styles", json!({}), session_id);
     let vars_fut = bridge.send_operation("get_variables", json!({}), session_id);
-    let comps_fut = bridge.send_operation("get_local_components", json!({}), session_id);
+    let comps_fut = fetch_components(&bridge, session_id);
 
     let (styles_res, vars_res, comps_res) = tokio::join!(styles_fut, vars_fut, comps_fut);
 
@@ -601,6 +614,11 @@ pub(super) async fn figma_rules(bridge: BridgeHandle, args: Value) -> ToolResult
         }
     }
 
+    if comps_data["partial"] == true {
+        lines.push(format!("**INCOMPLETE:** only {} of {} pages were scanned for components; more may exist (figma_read get_local_components fromPage:{}).",
+            comps_data["pagesScanned"], comps_data["pagesTotal"], comps_data["nextPage"]));
+        lines.push("".to_string());
+    }
     lines.push("---".to_string());
     lines.push("_Generated by figma-rust-mcp figma_read rules. Re-run when design system changes._".to_string());
 
@@ -654,6 +672,7 @@ pub(super) async fn figma_index(bridge: BridgeHandle, args: Value) -> ToolResult
                         "status": if cache.as_ref().is_some_and(|c| c["indexReady"] == false) { "stale" } else { "ready" },
                         "pluginConnected": connected,
                         "stats": st,
+                        "index": bridge.index_overview(session_id).await,
                         "cache": cache,
                         "toolTimings": tool_timings,
                     });
@@ -693,27 +712,12 @@ pub(super) async fn figma_index(bridge: BridgeHandle, args: Value) -> ToolResult
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let node_type = args.get("nodeType").and_then(|v| v.as_str());
             let limit = clamp_limit(&args, 30, 100);
-
-            match bridge.search_index_nodes(session_id, query, node_type, limit).await {
-                Some(results) => {
-                    let stats = bridge.get_index_stats(session_id).await;
-                    let results: Vec<Value> = results.iter().map(|n| n.search_summary()).collect();
-                    let out = json!({
-                        "query": query,
-                        "nodeType": node_type,
-                        "count": results.len(),
-                        "cached": true,
-                        "results": results,
-                        "scope": stats.as_ref().map(|stats| &stats.scopes),
-                        "complete": stats.as_ref().is_some_and(|stats| stats.complete),
-                    });
-                    ToolResult::text(out.to_string())
-                }
-                None => {
-                    ToolResult::text(json!({"results":[], "count":0, "scope":[], "complete":false,
-                        "status":"not_indexed", "hint":"Refresh the active page, then read or refresh one frame to expand its scope."}).to_string())
-                }
-            }
+            let mut reply = search_nodes_answer(&bridge, session_id, query, node_type, limit,
+                args["includeHidden"].as_bool().unwrap_or(false), args.get("nodeId")).await;
+            reply["query"] = json!(query);
+            reply["nodeType"] = json!(node_type);
+            reply["results"] = reply["nodes"].clone();
+            ToolResult::text(reply.to_string())
         }
 
         "search_components" => {
@@ -726,13 +730,14 @@ pub(super) async fn figma_index(bridge: BridgeHandle, args: Value) -> ToolResult
                         "query": name,
                         "count": results.len(),
                         "cached": true,
+                        "complete": true,
                         "components": results,
                     });
                     ToolResult::text(serde_json::to_string_pretty(&out).unwrap_or_default())
                 }
                 None => {
-                    match bridge.send_operation("get_local_components", json!({}), session_id).await {
-                        Ok(mut data) => { cap_components(&mut data, clamp_limit(&args, 200, 500)); ToolResult::text(data.to_string()) },
+                    match fetch_components(&bridge, session_id).await {
+                        Ok(mut data) => { cap_components(&mut data, clamp_limit(&args, 200, 500)); mark_component_coverage(&mut data); ToolResult::text(data.to_string()) },
                         Err(e) => ToolResult::error(e),
                     }
                 }
@@ -800,6 +805,23 @@ pub(super) async fn figma_index(bridge: BridgeHandle, args: Value) -> ToolResult
                 return ToolResult::error("Figma plugin not connected. Run the plugin in Figma first.");
             }
 
+            // A section-capable plugin re-queues its background scan and answers at once; progress
+            // is in `index` (status). nodeId re-scans just that section.
+            if bridge.sections_supported(session_id).await && args.get("depth").is_none() {
+                let mut params = json!({});
+                match args.get("nodeId").or_else(|| args.get("id")) {
+                    Some(id) => params["id"] = id.clone(),
+                    None => params["all"] = json!(true),
+                }
+                return match bridge.send_operation("index_refresh", params, session_id).await {
+                    Ok(queued) => ToolResult::text(serde_json::to_string_pretty(&json!({
+                        "success": true, "queued": queued, "index": bridge.index_overview(session_id).await,
+                        "message": "Background re-scan queued; sections finish one at a time. Check operation='status' for progress."
+                    })).unwrap_or_default()),
+                    Err(e) => ToolResult::error(format!("Index refresh failed: {}", e)),
+                };
+            }
+
             // Trigger index_scan operation on the plugin
             let start_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
             let mut params = json!({"deferComponents": args["includeComponents"] != true});
@@ -861,8 +883,59 @@ pub(super) async fn figma_index(bridge: BridgeHandle, args: Value) -> ToolResult
     }
 }
 
+/// One answer for both search_nodes entry points. `cached:true` only when every section the
+/// search covers is scanned and clean; otherwise the live tree answers, and an index hit list is
+/// only the fallback (flagged stale) when the plugin cannot.
+async fn search_nodes_answer(bridge: &BridgeHandle, session_id: Option<&str>, query: &str, node_type: Option<&str>,
+    limit: usize, include_hidden: bool, root: Option<&Value>) -> Value {
+    let root_id = root.and_then(Value::as_str);
+    let index = bridge.search_index(session_id, query, node_type, limit, root_id).await;
+    let coverage = index.as_ref().map(|i| json!(i.coverage));
+    let page_id = index.as_ref().and_then(|i| i.page_id.clone());
+    let summaries: Vec<Value> = index.as_ref().map(|i| i.nodes.iter().map(|n| n.search_summary()).collect()).unwrap_or_default();
+    if index.as_ref().is_some_and(|i| i.coverage.complete) {
+        return json!({"nodes":summaries,"count":summaries.len(),"cached":true,"complete":true,
+            "coverage":coverage,"pageId":page_id});
+    }
+    let mut live = json!({"limit": limit, "includeHidden": include_hidden});
+    if let Some(id) = root { live["id"] = id.clone(); }
+    if !query.is_empty() { live["query"] = json!(query); }
+    if let Some(t) = node_type { live["type"] = json!(t); }
+    match bridge.send_operation("search_nodes", live, session_id).await {
+        Ok(data) => json!({"nodes":data["results"],"count":data["total"],"cached":false,
+            "complete":!data["truncated"].as_bool().unwrap_or(false),"coverage":coverage,"pageId":page_id,
+            "hint":"The index does not cover this scope completely yet, so the live tree answered."}),
+        Err(_) => json!({"nodes":summaries,"count":summaries.len(),"cached":false,"complete":false,"stale":true,
+            "coverage":coverage,"pageId":page_id,
+            "hint":"Hits come from a partial or stale index and may miss nodes; the live search was unavailable."}),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fan_out_file_names_never_differ_only_by_case() {
+        let mut taken = std::collections::HashSet::new();
+        let names: Vec<String> = ["Header", "header", "HEADER", "header-2", "x"].iter()
+            .map(|t| super::target_path("/tmp/out.json", &json!(t), &mut taken)).collect();
+        let lower: std::collections::HashSet<_> = names.iter().map(|n| n.to_lowercase()).collect();
+        assert_eq!(lower.len(), names.len(), "{names:?}");
+        assert!(names[0].ends_with("out-Header.json"));
+    }
+
+    #[test]
+    fn continuation_pages_merge_without_duplicates_and_keep_partial_state() {
+        let mut data = json!({"components": [{"id": "1:1"}, {"id": "1:2"}], "componentSets": [], "partial": true, "nextPage": 2, "pagesScanned": 2, "pagesTotal": 5});
+        super::merge_components(&mut data, json!({"components": [{"id": "1:2"}, {"id": "2:1"}], "componentSets": [{"id": "s"}], "partial": true, "nextPage": 4, "pagesScanned": 2, "pagesTotal": 5}));
+        assert_eq!(data["components"].as_array().unwrap().len(), 3);
+        assert_eq!(data["total"], 4);
+        assert_eq!((data["partial"].clone(), data["nextPage"].clone(), data["pagesScanned"].clone()), (json!(true), json!(4), json!(4)));
+        super::merge_components(&mut data, json!({"components": [], "componentSets": []}));
+        assert!(data.get("partial").is_none() && data.get("nextPage").is_none());
+        super::mark_component_coverage(&mut data);
+        assert_eq!(data["complete"], true);
+    }
+
     use super::*;
 
     #[test]

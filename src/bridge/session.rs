@@ -20,6 +20,10 @@ pub struct QueuedOp {
     pub id: String,
     pub operation: String,
     pub params: Value,
+    /// Epoch ms after which the bridge has already told the caller the op failed;
+    /// the plugin must not run it (a retry would duplicate a write).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +72,16 @@ pub struct CachedRead {
     pub root: Option<String>,
 }
 
+/// A section scan in flight: chunks merge straight into the live index.
+pub struct SectionScan {
+    pub scan_id: String,
+    pub section_id: String,
+    pub revision: u64,
+    pub seen: std::collections::HashSet<String>,
+}
+
+const MAX_OTHER_PAGES: usize = 8;
+
 pub struct Session {
     pub cache_hits: u64,
     pub cache_misses: u64,
@@ -77,6 +91,10 @@ pub struct Session {
     pub read_cache_order: VecDeque<String>,
     pub read_cache_bytes: usize,
     pub pending_index: Option<(String, crate::bridge::index::FigmaIndex, Value)>,
+    /// The section scan streaming into `index` right now.
+    pub section_scan: Option<SectionScan>,
+    /// Indexes of pages that are not the active one, kept so switching back does not start over.
+    pub other_pages: HashMap<String, crate::bridge::index::FigmaIndex>,
     pub node_revision: u64,
     pub resync_requested: bool,
     pub cache_revision: u64,
@@ -111,6 +129,8 @@ impl Session {
             read_cache_order: VecDeque::new(),
             read_cache_bytes: 0,
             pending_index: None,
+            section_scan: None,
+            other_pages: HashMap::new(),
             node_revision: 0,
             resync_requested: false,
             cache_revision: 0,
@@ -147,6 +167,56 @@ impl Session {
 
     pub fn is_connected(&self) -> bool {
         self.ws_tx.is_some() || (self.last_poll_at > 0 && (now_ms() - self.last_poll_at) < HEALTH_TTL_MS)
+    }
+
+    /// The plugin can scan page sections in the background (it lists `index_refresh`).
+    pub fn sections_supported(&self) -> bool {
+        self.operations.as_ref().is_some_and(|ops| ops.iter().any(|op| op == "index_refresh"))
+    }
+
+    /// Make `page` the active index page: the current one is set aside, a set-aside one for
+    /// `page` comes back (stale until rescanned). False when no index exists for `page` yet.
+    pub fn activate_page(&mut self, page: Option<&str>) -> bool {
+        let Some(page) = page else { return self.index.is_some() };
+        if self.index.as_ref().is_some_and(|idx| idx.page_id.as_deref() == Some(page)) { return true; }
+        self.section_scan = None;
+        self.pending_index = None;
+        if let Some(old) = self.index.take() {
+            if self.other_pages.len() >= MAX_OTHER_PAGES {
+                if let Some(evict) = self.other_pages.keys().next().cloned() { self.other_pages.remove(&evict); }
+            }
+            if let Some(id) = old.page_id.clone() { self.other_pages.insert(id, old); }
+        }
+        self.index = self.other_pages.remove(page);
+        if let Some(idx) = &mut self.index { idx.mark_all_stale(); }
+        self.invalidate_reads();
+        self.index.is_some()
+    }
+
+    /// A tab that now shows a different document (a Draft duplicated again) must not serve the
+    /// old document's index.
+    pub fn adopt_document_id(&mut self, id: Option<&str>) {
+        let Some(id) = id else { return };
+        if self.document_id.as_deref().is_some_and(|old| old != id) {
+            self.index = None;
+            self.other_pages.clear();
+            self.pending_index = None;
+            self.section_scan = None;
+            self.invalidate_reads();
+        }
+        self.document_id = Some(id.to_string());
+    }
+
+    /// The plugin runtime (re)connected: its revision counter restarted, so every index is
+    /// stale. They keep serving, flagged, until background scans refresh them.
+    pub fn mark_indexes_stale(&mut self) {
+        self.node_revision = 0;
+        self.pending_index = None;
+        self.section_scan = None;
+        for idx in self.index.iter_mut().chain(self.other_pages.values_mut()) {
+            idx.tokens_dirty = true;
+            idx.mark_all_stale();
+        }
     }
 
     pub fn invalidate_reads(&mut self) {

@@ -11,7 +11,8 @@ pub(super) fn coverage(data: &Value) -> Value {
     json!({"nodesReturned":nodes.len(), "textsReturned":nodes.iter().filter(|n| n["type"] == "TEXT").count(),
         "traversalComplete":data["complete"], "subtreeComplete":data["complete"] == true && opaque == 0 && unexpanded == 0,
         "opaqueInstances":opaque,"unexpandedNodes":unexpanded,"budgetReached":data["budgetReached"],
-        "scope":data["scope"],"revision":data["revision"],"componentResolution":data["componentResolution"]})
+        "scope":data["scope"],"revision":data["revision"],"componentResolution":data["componentResolution"],
+        "modesUnresolved":data["modesUnresolved"] == true})
 }
 
 // Exact repeated property bundles only: identity, topology and copy stay inline.
@@ -87,11 +88,13 @@ async fn read_pages(bridge: &BridgeHandle, mut params: Value, session: Option<&s
     let mut nodes = Vec::new();
     let mut resolved = 0;
     let mut components_truncated = false;
+    let mut modes_unresolved = false;
     let mut names = Map::new();
     loop {
         let mut page = bridge.send_operation("read_nodes",params,session).await?;
         resolved += page["componentResolution"]["resolved"].as_u64().unwrap_or(0);
         components_truncated |= page["componentResolution"]["truncated"] == true;
+        modes_unresolved |= page["modesUnresolved"] == true;
         let Value::Array(page_nodes) = page["nodes"].take() else { return Err("Reader returned no nodes".into()) };
         nodes.extend(page_nodes);
         if let Some(page_names) = page["names"].as_object() {
@@ -102,6 +105,7 @@ async fn read_pages(bridge: &BridgeHandle, mut params: Value, session: Option<&s
         } else {
             page["nodes"] = Value::Array(nodes);
             page["componentResolution"] = json!({"resolved":resolved,"truncated":components_truncated});
+            if modes_unresolved { page["modesUnresolved"] = json!(true); }
             if !names.is_empty() { page["names"] = Value::Object(names); }
             return Ok(page);
         }
@@ -114,6 +118,13 @@ pub(super) fn truncation_notice(data: &Value) -> String {
     if data["complete"] == true || data["nextCursor"].is_string() { return String::new(); }
     format!("# TRUNCATED: the plugin stopped after {} nodes ({}), so the rest of this subtree is NOT in this output. Read narrower sections instead: get_spec mode=outline with nodeIds of the child frames.\n",
         data["totalRead"], if data["budgetReached"] == true { "node budget reached" } else { "read incomplete" })
+}
+
+/// A truncated read must say so in the JSON the caller sees, also when the records went to a file.
+fn flag_truncation(reply: &mut Value, notice: &str) {
+    if notice.is_empty() { return; }
+    reply["truncated"] = json!(true);
+    reply["notice"] = json!(notice.trim());
 }
 
 pub(super) async fn get_spec(bridge: BridgeHandle, args: Value) -> ToolResult {
@@ -150,13 +161,15 @@ pub(super) async fn get_spec(bridge: BridgeHandle, args: Value) -> ToolResult {
             if let Err(e) = tokio::fs::create_dir_all(parent).await { return ToolResult::error(e.to_string()); }
         }
         if let Err(e) = tokio::fs::write(path,data.to_string()).await { return ToolResult::error(e.to_string()); }
-        return ToolResult::text(json!({"savedTo":std::fs::canonicalize(path).unwrap_or(path.to_path_buf()),"coverage":coverage,
-            "hint":"Raw records saved outside context. Read a section with nodeId + mode:spec, or one node with mode:detail."}).to_string());
+        let mut reply = json!({"savedTo":std::fs::canonicalize(path).unwrap_or(path.to_path_buf()),"coverage":coverage,
+            "hint":"Raw records saved outside context. Read a section with nodeId + mode:spec, or one node with mode:detail."});
+        flag_truncation(&mut reply, &truncation_notice(&data));
+        return ToolResult::text(reply.to_string());
     }
     let raw_bytes = data.to_string().len();
     let mut out = if args["detail"] == "full" { data.clone() } else { compact(&data) };
     let notice = truncation_notice(&data);
-    if !notice.is_empty() { out["truncated"] = json!(notice.trim()); }
+    flag_truncation(&mut out, &notice);
     out["coverage"] = coverage;
     out["rawBytes"] = json!(raw_bytes);
     out["mustCheck"] = json!(super::outline::must_check(&data).trim());
@@ -188,7 +201,12 @@ async fn outline(bridge: &BridgeHandle, mut params: Value, args: &Value, session
     if args["zoomIcons"] == true { checks.push_str(&zoom_icons(bridge, &data, session).await); }
     let header = format!("{checks}# outline nodes={} lines={} complete={}{}\n",
         coverage["nodesReturned"], text.lines().count(), coverage["subtreeComplete"],
-        if data["componentResolution"]["truncated"] == true { " (instance components truncated)" } else { "" });
+        match (data["componentResolution"]["truncated"] == true, data["modesUnresolved"] == true) {
+            (true, true) => " (instance components truncated; variable modes unresolved, # MODES may be incomplete)",
+            (true, false) => " (instance components truncated)",
+            (false, true) => " (variable modes unresolved, # MODES may be incomplete)",
+            _ => "",
+        });
     let header = format!("{}{header}", truncation_notice(&data));
     if let Some(path) = args["outputPath"].as_str() {
         let path = std::path::Path::new(path);
@@ -196,7 +214,9 @@ async fn outline(bridge: &BridgeHandle, mut params: Value, args: &Value, session
             if let Err(e) = tokio::fs::create_dir_all(parent).await { return ToolResult::error(e.to_string()); }
         }
         if let Err(e) = tokio::fs::write(path,format!("{header}{text}")).await { return ToolResult::error(e.to_string()); }
-        return ToolResult::text(json!({"savedTo":std::fs::canonicalize(path).unwrap_or(path.to_path_buf()),"coverage":coverage}).to_string());
+        let mut reply = json!({"savedTo":std::fs::canonicalize(path).unwrap_or(path.to_path_buf()),"coverage":coverage});
+        flag_truncation(&mut reply, &truncation_notice(&data));
+        return ToolResult::text(reply.to_string());
     }
     ToolResult::text(format!("{header}{text}"))
 }
@@ -292,6 +312,53 @@ mod tests {
         });
         let data = read_all(&BridgeHandle::Direct(state),json!({"id":"root"}),Some("s")).await.unwrap();
         assert_eq!(data["nodes"].as_array().unwrap().len(),2);
+        responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn truncated_reads_saved_to_a_file_still_report_truncation() {
+        for mode in ["spec", "outline"] {
+            let state = crate::bridge::server::BridgeState::new(0);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut session = crate::bridge::session::Session::new("t".into(), None);
+            session.ws_tx = Some(tx);
+            state.inner.lock().await.sessions.insert("t".into(), session);
+            let responder_state = state.clone();
+            let responder = tokio::spawn(async move {
+                let message = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+                let request: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                let page = json!({"nodes":[{"id":"root","type":"FRAME","name":"Root"}],"nextCursor":null,"complete":false,"totalRead":50000,"budgetReached":true});
+                responder_state.inner.lock().await.sessions.get_mut("t").unwrap().pending.remove(request["id"].as_str().unwrap()).unwrap().sender.send(Ok(page)).unwrap();
+            });
+            let path = std::env::temp_dir().join(format!("figma-trunc-{mode}-{}.txt", std::process::id()));
+            let result = get_spec(BridgeHandle::Direct(state), json!({"nodeId":"root","mode":mode,"sessionId":"t","outputPath":path})).await;
+            let serialized = serde_json::to_value(result).unwrap();
+            let payload: Value = serde_json::from_str(serialized["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(payload["truncated"], true, "{mode}: {payload}");
+            assert!(payload["notice"].as_str().unwrap().starts_with("# TRUNCATED"), "{mode}: {payload}");
+            responder.await.unwrap();
+            tokio::fs::remove_file(path).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn unresolved_variable_modes_on_any_page_surface_in_the_merged_read() {
+        let state = crate::bridge::server::BridgeState::new(0);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut session = crate::bridge::session::Session::new("s".into(),None);
+        session.ws_tx = Some(tx);
+        state.inner.lock().await.sessions.insert("s".into(),session);
+        let responder_state = state.clone();
+        let responder = tokio::spawn(async move {
+            for page in [json!({"nodes":[{"id":"a"}],"nextCursor":"c","complete":false,"modesUnresolved":true}),
+                         json!({"nodes":[{"id":"b"}],"nextCursor":null,"complete":true})] {
+                let message = tokio::time::timeout(std::time::Duration::from_secs(2),rx.recv()).await.unwrap().unwrap();
+                let request: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                responder_state.inner.lock().await.sessions.get_mut("s").unwrap().pending.remove(request["id"].as_str().unwrap()).unwrap().sender.send(Ok(page)).unwrap();
+            }
+        });
+        let data = read_all(&BridgeHandle::Direct(state),json!({"id":"root"}),Some("s")).await.unwrap();
+        assert_eq!(coverage(&data)["modesUnresolved"],true);
         responder.await.unwrap();
     }
 

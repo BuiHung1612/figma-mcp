@@ -466,15 +466,13 @@ async fn handle_socket(
                         if val["type"] == "runtime-capabilities" {
                             let mut inner = state_clone.inner.lock().await;
                             if let Some(s) = inner.sessions.get_mut(&sid_clone) {
-                                s.document_id = val["documentId"].as_str().map(str::to_owned).or(s.document_id.clone());
+                                s.adopt_document_id(val["documentId"].as_str());
                                 s.runtime_version = val["runtimeVersion"].as_str().map(str::to_owned);
                                 s.protocol_version = val["protocolVersion"].as_u64();
-                                s.node_revision = 0;
-                                s.pending_index = None;
+                                s.mark_indexes_stale();
                                 s.resync_requested = false;
                                 s.operations = val["operations"].as_array().map(|ops| ops.iter().filter_map(Value::as_str).map(str::to_owned).collect());
                                 s.invalidate_reads();
-                                if let Some(idx) = &mut s.index { idx.tokens_dirty = true; }
                             }
                             continue;
                         }
@@ -545,7 +543,7 @@ async fn handle_socket(
                             continue;
                         }
 
-                        if matches!(val["type"].as_str(), Some("nodes-invalidated" | "node-patch" | "index-start" | "index-chunk" | "index-update" | "index-abort")) {
+                        if matches!(val["type"].as_str(), Some("nodes-invalidated" | "node-patch" | "index-start" | "index-chunk" | "index-update" | "index-abort" | "index-components")) {
                             state_clone.receive_index_event(&sid_clone, &val).await;
                             continue;
                         }
@@ -580,7 +578,7 @@ async fn handle_socket(
                     // Fast Binary IPC (MessagePack)
                     if let Ok(mut val) = rmp_serde::from_slice::<Value>(&bin_bytes) {
                         if !owner && (val.get("type").is_some() || val.get("id").is_none()) { continue; }
-                        if matches!(val["type"].as_str(), Some("nodes-invalidated" | "node-patch" | "index-start" | "index-chunk" | "index-update" | "index-abort")) {
+                        if matches!(val["type"].as_str(), Some("nodes-invalidated" | "node-patch" | "index-start" | "index-chunk" | "index-update" | "index-abort" | "index-components")) {
                             state_clone.receive_index_event(&sid_clone, &val).await;
                             continue;
                         }
@@ -1178,7 +1176,7 @@ mod contract_tests {
         let (tx, rx) = oneshot::channel();
         session.long_poll = Some(tx);
         drop(rx); // poll timed out or the plugin aborted it
-        session.queue.push(QueuedOp { id: "op".into(), operation: "modify".into(), params: json!({}) });
+        session.queue.push(QueuedOp { id: "op".into(), operation: "modify".into(), params: json!({}), deadline: None });
         session.flush_to_long_poll();
         assert_eq!(session.queue.len(), 1);
         assert!(session.long_poll.is_none());

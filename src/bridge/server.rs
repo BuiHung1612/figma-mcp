@@ -7,7 +7,7 @@ use tokio::sync::{oneshot, Mutex};
 use uuid::Uuid;
 
 use super::session::{
-    PendingOp, QueuedOp, Session, SessionInfo, SessionStats, MAX_QUEUE,
+    PendingOp, QueuedOp, SectionScan, Session, SessionInfo, SessionStats, MAX_QUEUE,
 };
 use crate::mcp::protocol::JsonRpcResponse;
 
@@ -34,7 +34,7 @@ fn is_read_operation(operation: &str) -> bool {
         "getpagenodes" | "getnodedetail" | "getdesigncontext" | "getcss" | "getcomponentmap" | "getunmappedcomponents" |
         "getstyles" | "getvariables" | "getvariabletokens" | "gettokens" | "getlocalcomponents" | "getviewport" |
         "screenshot" | "exportsvg" | "exportimage" | "exportassets" | "scandesign" | "searchnodes" | "indexscan" |
-        "getcomponentproperties" | "getreactions" | "readnodes" |
+        "getcomponentproperties" | "getreactions" | "readnodes" | "indexrefresh" | "indexstatus" |
         // Undo checkpoints and font lookups never change the document.
         "commitundo" | "listavailablefonts" | "loadfont" | "findbykey")
 }
@@ -165,6 +165,50 @@ mod read_cache_tests {
         assert!(!inner.sessions["s"].resync_requested);
     }
 
+    #[tokio::test]
+    async fn dispatched_requests_carry_the_bridge_deadline() {
+        let state = BridgeState::new(0);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut session = Session::new("s".into(), None);
+        session.ws_tx = Some(tx);
+        state.inner.lock().await.sessions.insert("s".into(), session);
+        let before = now_ms();
+        let dispatch = state.clone();
+        let call = tokio::spawn(async move { dispatch.send_operation("create", json!({}), Some("s")).await });
+        let Message::Text(request) = rx.recv().await.unwrap() else { panic!("expected request") };
+        let request: Value = serde_json::from_str(&request).unwrap();
+        let deadline = request["deadline"].as_u64().expect("deadline");
+        assert!(deadline >= before + DEFAULT_OP_TIMEOUT_MS && deadline <= now_ms() + DEFAULT_OP_TIMEOUT_MS);
+        state.inner.lock().await.sessions.get_mut("s").unwrap().pending
+            .remove(request["id"].as_str().unwrap()).unwrap().sender.send(Ok(json!({}))).unwrap();
+        call.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_or_continuation_component_scans_are_never_cached_as_complete() {
+        let state = BridgeState::new(0);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut session = Session::new("s".into(), None);
+        session.ws_tx = Some(tx);
+        let mut idx = crate::bridge::index::FigmaIndex::from_raw("s", "f", &json!([{"id":"a","type":"FRAME"}]), None, None, None, 0);
+        idx.page_id = Some("page".into());
+        session.index = Some(idx);
+        state.inner.lock().await.sessions.insert("s".into(), session);
+        for (params, reply, indexed) in [
+            (json!({}), json!({"components": [], "componentSets": [], "partial": true, "nextPage": 1}), false),
+            (json!({"fromPage": 1}), json!({"components": [], "componentSets": []}), false),
+            (json!({}), json!({"components": [], "componentSets": []}), true),
+        ] {
+            let dispatch = state.clone();
+            let call = tokio::spawn(async move { dispatch.send_operation("get_local_components", params, Some("s")).await });
+            let Message::Text(request) = rx.recv().await.unwrap() else { panic!("expected request") };
+            let id = serde_json::from_str::<Value>(&request).unwrap()["id"].as_str().unwrap().to_string();
+            state.inner.lock().await.sessions.get_mut("s").unwrap().pending.remove(&id).unwrap().sender.send(Ok(reply)).unwrap();
+            call.await.unwrap().unwrap();
+            assert_eq!(state.inner.lock().await.sessions["s"].index.as_ref().unwrap().stats.components_indexed, indexed);
+        }
+    }
+
     #[test]
     fn cache_keys_preserve_detail_contract_and_exclude_selection_and_exports() {
         assert_ne!(read_cache_key("get_design", &json!({"id":"1:1", "detail":"full"})),
@@ -250,6 +294,52 @@ mod read_cache_tests {
         read.await.unwrap().unwrap();
         assert!(state.inner.lock().await.sessions["s"].read_cache.is_empty());
     }
+
+    #[tokio::test]
+    async fn section_events_build_the_index_and_cached_means_complete() {
+        let state = BridgeState::new(0);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut session = Session::new("s".into(), None);
+        session.ws_tx = Some(tx);
+        session.operations = Some(vec!["index_refresh".into(), "index_scan".into()]);
+        state.inner.lock().await.sessions.insert("s".into(), session);
+        let ev = |v: Value| { let state = state.clone(); async move { state.receive_index_event("s", &v).await } };
+        // depth-0 page scan: only seeds the section list
+        ev(json!({"type":"index-start","scanId":"p","pageId":"pg","revision":0,"scope":{"id":"pg","depth":0}})).await;
+        ev(json!({"type":"index-chunk","scanId":"p","pageId":"pg","revision":0,"nodes":[
+            {"id":"s1","name":"Hero","type":"SECTION","parentId":"pg","childIds":[]},
+            {"id":"s2","name":"Footer","type":"FRAME","parentId":"pg","childIds":[]}]})).await;
+        ev(json!({"type":"index-update","scanId":"p","pageId":"pg","revision":0,"startMs":1,"data":{"complete":true,"components":{"components":[],"componentSets":[]}}})).await;
+        let hit = state.search_index(Some("s"), "", None, 10, None).await.unwrap();
+        assert_eq!((hit.coverage.total_sections, hit.coverage.scanned_sections, hit.coverage.complete), (2, 0, false));
+        // one section scan, streamed
+        ev(json!({"type":"index-start","scanId":"a","sectionId":"s1","pageId":"pg","revision":0,"scope":{"id":"s1"}})).await;
+        ev(json!({"type":"index-chunk","scanId":"a","sectionId":"s1","pageId":"pg","revision":0,"nodes":[
+            {"id":"s1","name":"Hero","type":"SECTION","parentId":"pg","childIds":["t"]},
+            {"id":"t","name":"Title","type":"TEXT","parentId":"s1","content":"Welcome"}]})).await;
+        ev(json!({"type":"index-update","scanId":"a","sectionId":"s1","pageId":"pg","revision":0,"data":{}})).await;
+        let hit = state.search_index(Some("s"), "welcome", None, 10, None).await.unwrap();
+        assert_eq!((hit.nodes.len(), hit.coverage.scanned_sections, hit.coverage.complete), (1, 1, false));
+        assert!(state.search_index(Some("s"), "welcome", None, 10, Some("t")).await.unwrap().coverage.complete);
+        ev(json!({"type":"index-start","scanId":"b","sectionId":"s2","pageId":"pg","revision":0,"scope":{"id":"s2"}})).await;
+        ev(json!({"type":"index-chunk","scanId":"b","sectionId":"s2","pageId":"pg","revision":0,"nodes":[
+            {"id":"s2","name":"Footer","type":"FRAME","parentId":"pg","childIds":[]}]})).await;
+        ev(json!({"type":"index-update","scanId":"b","sectionId":"s2","pageId":"pg","revision":0,"data":{}})).await;
+        assert!(state.search_index(Some("s"), "", None, 10, None).await.unwrap().coverage.complete);
+        assert!(state.get_index_stats(Some("s")).await.unwrap().complete);
+        // an invalidation reopens only the section it touches
+        ev(json!({"type":"nodes-invalidated","pageId":"pg","revision":1,"ids":["Is1;4:4"]})).await;
+        let c = state.search_index(Some("s"), "", None, 10, None).await.unwrap().coverage;
+        assert_eq!((c.dirty_sections, c.complete), (1, false));
+        // another page's event is routed, not dropped; the first page is set aside
+        ev(json!({"type":"nodes-invalidated","pageId":"pg2","revision":2,"ids":["x"]})).await;
+        let inner = state.inner.lock().await;
+        assert!(inner.sessions["s"].other_pages.contains_key("pg"));
+        drop(inner);
+        let mut saw_resync = false;
+        while let Ok(Message::Text(m)) = rx.try_recv() { saw_resync |= m.contains("index-resync"); }
+        assert!(saw_resync, "an unknown page asks the plugin for a snapshot");
+    }
 }
 
 /// `~/.figma-rust-mcp`, shared with the npm CLI (`os.homedir()`).
@@ -301,6 +391,26 @@ pub struct BridgeInner {
 }
 
 impl BridgeInner {
+    /// Drop tool locks nobody holds or waits for; a tab that comes back gets a fresh one. Without
+    /// this every session that never reported a documentId would leave an entry behind.
+    pub fn prune_doc_locks(&mut self) {
+        self.doc_locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+
+    /// The tool lock of a session's document (tabs of one file share it). The key is the
+    /// documentId, or the session id until that arrives; when it arrives, the lock already in
+    /// use under the session id moves to the document key, so a request holding it and a later
+    /// request on the same tab still exclude each other.
+    pub fn doc_lock(&mut self, sid: &str) -> Option<Arc<tokio::sync::RwLock<()>>> {
+        self.prune_doc_locks();
+        let document_id = self.sessions.get(sid)?.document_id.clone();
+        let Some(key) = document_id else { return Some(self.doc_locks.entry(sid.to_string()).or_default().clone()) };
+        if !self.doc_locks.contains_key(&key) {
+            if let Some(early) = self.doc_locks.remove(sid) { self.doc_locks.insert(key.clone(), early); }
+        }
+        Some(self.doc_locks.entry(key).or_default().clone())
+    }
+
     /// Drop idle disconnected sessions (and their tasks) at most every 30s.
     pub fn expire_sessions(&mut self, now: u64) {
         if now.saturating_sub(self.last_cleanup_at) <= 30_000 { return; }
@@ -309,6 +419,7 @@ impl BridgeInner {
             s.is_connected() || !s.queue.is_empty() || !s.pending.is_empty()
                 || now.saturating_sub(s.last_poll_at.max(s.disconnected_at)) < super::session::SESSION_EXPIRE_MS
         });
+        self.prune_doc_locks();
         let sessions: std::collections::HashSet<_> = self.sessions.keys().cloned().collect();
         self.tasks.retain(|_, task| sessions.contains(&task.session_id));
     }
@@ -462,6 +573,8 @@ impl BridgeState {
                 _ => return Err("export_node supports PNG, JPG/JPEG or SVG".into()),
             }
         } else { operation };
+        // A continuation page of get_local_components is a tail, never the whole catalogue.
+        let component_tail = params.get("fromPage").and_then(Value::as_u64).unwrap_or(0) > 0;
         let (rx, op_id, timeout_ms, target_sid, cache_key, cache_revision) = {
             let mut inner = self.inner.lock().await;
 
@@ -564,6 +677,7 @@ impl BridgeState {
                 id: op_id.clone(),
                 operation: operation.to_string(),
                 params,
+                deadline: Some(now_ms() + timeout_ms),
             };
 
             let (tx, rx) = oneshot::channel();
@@ -585,6 +699,7 @@ impl BridgeState {
                     "id": queued_op.id,
                     "operation": queued_op.operation,
                     "params": queued_op.params,
+                    "deadline": queued_op.deadline,
                 });
                 ws_tx.send(Message::Text(payload.to_string())).is_ok()
             } else {
@@ -659,7 +774,7 @@ impl BridgeState {
                         }
                     }
                 }
-                if operation == "get_local_components" {
+                if operation == "get_local_components" && !component_tail {
                     if let Ok(data) = &val {
                         let mut inner = self.inner.lock().await;
                         if let Some(idx) = inner.sessions.get_mut(&target_sid).and_then(|s| s.index.as_mut()) {
@@ -723,7 +838,8 @@ impl BridgeState {
     pub(super) async fn update_changed_nodes(&self, sid: &str, page: Option<&str>, nodes: &[Value], deleted: &[String]) {
         let mut inner = self.inner.lock().await;
         if let Some(session) = inner.sessions.get_mut(sid) {
-            if session.index.as_ref().is_some_and(|idx| idx.page_id.as_deref() != page) { return; }
+            // A change on another page goes to that page's index instead of being dropped.
+            if !session.activate_page(page) { return; }
             let ids: Vec<_> = nodes.iter().flat_map(|n| [n["id"].as_str(),n["parentId"].as_str()])
                 .flatten().filter(|id| session.index.as_ref().is_some_and(|idx| idx.nodes.contains_key(*id)))
                 .map(str::to_owned).chain(deleted.iter().cloned()).collect();
@@ -743,36 +859,44 @@ impl BridgeState {
         let mut resync = false;
         match event["type"].as_str() {
             Some("nodes-invalidated") => {
-                if session.index.as_ref().is_some_and(|idx| idx.page_id.as_deref() != page) {
-                    return;
-                }
                 if let Some(rev) = revision { session.node_revision = session.node_revision.max(rev); }
+                // An event for another page reaches that page's index; with none, a snapshot is needed.
+                session.activate_page(page);
                 let ids: Vec<String> = event["ids"].as_array().map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
                 if event["reset"] == true {
                     session.invalidate_reads();
                     if let Some(idx) = &mut session.index { idx.mark_dirty(); }
                     resync = true;
+                } else if session.index.is_none() {
+                    resync = true;
                 } else {
-                    let affected: Vec<String> = ids.iter().map(|id| {
-                        if session.index.as_ref().is_some_and(|idx| idx.nodes.contains_key(id)) { return id.clone(); }
-                        event["paths"][id].as_array().and_then(|path| path.iter().filter_map(Value::as_str)
-                            .find(|ancestor| session.index.as_ref().is_some_and(|idx| idx.nodes.contains_key(*ancestor))))
-                            .unwrap_or(id).to_string()
-                    }).collect();
-                    session.invalidate_nodes(&affected);
+                    let mut affected = Vec::new();
                     if let Some(idx) = &mut session.index {
-                        let known: Vec<_> = ids.into_iter().filter(|id| idx.nodes.contains_key(id)).collect();
-                        idx.pending_nodes.extend(known);
-                    } else { resync = true; }
+                        for id in &ids {
+                            let path: Vec<&str> = event["paths"][id].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                            affected.push(std::iter::once(id.as_str()).chain(path.iter().copied())
+                                .find(|n| idx.nodes.contains_key(*n)).unwrap_or(id).to_string());
+                            idx.mark_dirty_at(id, &path);
+                        }
+                    }
+                    session.invalidate_nodes(&affected);
                 }
             }
             Some("node-patch") => {
-                if session.index.as_ref().is_some_and(|idx| idx.page_id.as_deref() != page) { return; }
+                session.activate_page(page);
                 if let (Some(base), Some(rev), Some(patches)) = (event["baseRevision"].as_u64(), revision, event["patches"].as_array()) {
                     if let Some(idx) = &mut session.index {
                         resync = !idx.apply_patch_batch(base, rev, patches);
                         session.node_revision = session.node_revision.max(rev);
                     } else { resync = true; }
+                } else { resync = true; }
+            }
+            Some("index-start") if event["sectionId"].is_string() => {
+                let (Some(scan), Some(section), Some(rev)) = (event["scanId"].as_str(), event["sectionId"].as_str(), revision) else { return };
+                session.activate_page(page);
+                let started = session.index.as_mut().is_some_and(|idx| idx.begin_section_scan(section));
+                if started {
+                    session.section_scan = Some(SectionScan { scan_id: scan.into(), section_id: section.into(), revision: rev, seen: Default::default() });
                 } else { resync = true; }
             }
             Some("index-start") => {
@@ -788,12 +912,34 @@ impl BridgeState {
                     }
                 } else { resync = true; }
             }
+            Some("index-chunk") if event["sectionId"].is_string() => {
+                let Some(scan) = session.section_scan.as_mut().filter(|s| Some(s.scan_id.as_str()) == event["scanId"].as_str()) else { return };
+                if let (Some(idx), Some(nodes)) = (session.index.as_mut().filter(|i| i.page_id.as_deref() == page), event["nodes"].as_array()) {
+                    idx.merge_section_chunk(&scan.section_id, nodes, scan.revision, &mut scan.seen);
+                }
+            }
             Some("index-chunk") => {
                 if let Some((scan, idx, _)) = &mut session.pending_index {
                     if Some(scan.as_str()) == event["scanId"].as_str() && idx.page_id.as_deref() == page && Some(idx.revision) == revision {
                         if let Some(nodes) = event["nodes"].as_array() { idx.merge_chunk(nodes); }
                     }
                 } else { resync = true; }
+            }
+            Some("index-update") if event["sectionId"].is_string() => {
+                let scan = session.section_scan.take().filter(|s| Some(s.scan_id.as_str()) == event["scanId"].as_str());
+                let ok = scan.is_some() && session.index.as_ref().is_some_and(|i| i.page_id.as_deref() == page);
+                if let (Some(scan), true) = (scan, ok) {
+                    let data = &event["data"];
+                    if let Some(idx) = &mut session.index {
+                        idx.finish_section_scan(&scan.section_id, &scan.seen, scan.revision,
+                            data["dirty"] == true, data["nodesTruncated"] == true, now_ms());
+                    }
+                    session.invalidate_reads();
+                }
+                if let Some(tx) = &session.ws_tx {
+                    let _ = tx.send(Message::Text(json!({"type":"index-ack", "scanId":event["scanId"],
+                        "pageId":event["pageId"], "success":ok, "error":if ok { None } else { Some("Index stream no longer active") }}).to_string()));
+                }
             }
             Some("index-update") => {
                 let matches = session.pending_index.as_ref().is_some_and(|(scan, idx, _)|
@@ -814,8 +960,22 @@ impl BridgeState {
                         event["fileName"].as_str().unwrap_or("unknown"), &json!([]), data.get("styles"),
                         data.get("variables"), data.get("components"), event["startMs"].as_u64().unwrap_or_else(now_ms));
                     let page_snapshot = scope["id"].as_str() == page;
+                    let seed = page_snapshot && session.sections_supported() && scope["depth"] == 0;
                     session.invalidate_nodes(&[scope["id"].as_str().unwrap_or("").to_string()]);
-                    if page_snapshot || session.index.as_ref().is_none_or(|idx| idx.page_id.as_deref() != page) {
+                    if seed {
+                        // The page's top-level list: sections merge into what is already indexed.
+                        session.activate_page(page);
+                        let old = session.index.take().filter(|i| i.page_id.as_deref() == page);
+                        if let Some(old) = old { metadata.adopt_scan_state(old); }
+                        metadata.page_id = nodes.page_id.clone();
+                        metadata.revision = nodes.revision;
+                        let top: Vec<Value> = nodes.top_level_frames.iter().filter_map(|id| nodes.nodes.get(id))
+                            .filter_map(|n| serde_json::to_value(n).ok()).collect();
+                        metadata.seed_sections(&top);
+                        metadata.record_scope(&scope, data["complete"] == true);
+                        session.index = Some(metadata);
+                        session.invalidate_reads();
+                    } else if page_snapshot || session.index.as_ref().is_none_or(|idx| idx.page_id.as_deref() != page) {
                         metadata.nodes = std::mem::take(&mut nodes.nodes);
                         metadata.top_level_frames = std::mem::take(&mut nodes.top_level_frames);
                         metadata.page_id = nodes.page_id;
@@ -842,7 +1002,23 @@ impl BridgeState {
                         "error":if resync { Some("Document changed during sync") } else { None }}).to_string()));
                 }
             }
+            Some("index-components") => {
+                // The plugin's background catalogue task: a partial answer stays flagged partial.
+                session.activate_page(page);
+                if let (Some(idx), true) = (session.index.as_mut(), event["data"]["components"].is_array()) {
+                    idx.cache_components(&event["data"]);
+                    session.invalidate_reads();
+                }
+            }
             Some("index-abort") => {
+                if event["sectionId"].is_string() {
+                    if session.section_scan.as_ref().is_some_and(|s| Some(s.scan_id.as_str()) == event["scanId"].as_str()) {
+                        if let Some(scan) = session.section_scan.take() {
+                            if let Some(idx) = &mut session.index { idx.abort_section_scan(&scan.section_id); }
+                        }
+                    }
+                    return;
+                }
                 if session.pending_index.as_ref().is_some_and(|(scan, _, _)| Some(scan.as_str()) == event["scanId"].as_str()) {
                     session.pending_index = None;
                 }
@@ -854,8 +1030,11 @@ impl BridgeState {
         if resync && !session.resync_requested {
             session.invalidate_reads();
             if let Some(idx) = &mut session.index { idx.mark_dirty(); }
+            // Sections still dirty or stale go first in the plugin's background queue.
+            let needy: Vec<&str> = session.index.as_ref().map(|idx| idx.sections.iter()
+                .filter(|s| s.dirty || s.stale).map(|s| s.id.as_str()).collect()).unwrap_or_default();
             if let Some(tx) = &session.ws_tx {
-                let _ = tx.send(Message::Text(json!({"type":"index-resync"}).to_string()));
+                let _ = tx.send(Message::Text(json!({"type":"index-resync","sections":needy}).to_string()));
                 session.resync_requested = true;
             }
         }
@@ -868,8 +1047,49 @@ impl BridgeState {
         inner.sessions.get(&sid).and_then(|s| s.index.as_ref().map(|idx| {
             let mut stats = idx.stats.clone();
             stats.complete &= idx.pending_nodes.is_empty() && !idx.dirty;
+            stats.sections_done = stats.sections_done.min(stats.sections_total);
             stats
         }))
+    }
+
+    /// Hits from whatever the index holds, with what that index covers; callers decide from
+    /// `coverage.complete` whether the hits are the whole answer.
+    pub async fn search_index(&self, session_id: Option<&str>, query: &str, node_type: Option<&str>, limit: usize,
+        root: Option<&str>) -> Option<crate::bridge::index::IndexSearch> {
+        let inner = self.inner.lock().await;
+        let sid = Self::resolve_session_id(&inner, session_id);
+        let idx = inner.sessions.get(&sid)?.index.as_ref().filter(|idx| idx.stats.indexed_at_ms > 0)?;
+        let known_root = root.is_none_or(|r| idx.nodes.contains_key(r));
+        let mut coverage = idx.coverage(root);
+        coverage.complete &= known_root;
+        Some(crate::bridge::index::IndexSearch {
+            nodes: if known_root { idx.search_nodes_in(query, node_type, limit, root).into_iter().cloned().collect() } else { vec![] },
+            coverage, page_id: idx.page_id.clone(),
+        })
+    }
+
+    /// Section-level progress of the active page index, for figma_status and index status.
+    pub async fn index_overview(&self, session_id: Option<&str>) -> Option<Value> {
+        let inner = self.inner.lock().await;
+        let sid = Self::resolve_session_id(&inner, session_id);
+        let session = inner.sessions.get(&sid)?;
+        let idx = session.index.as_ref()?;
+        let c = idx.coverage(None);
+        Some(json!({
+            "pageId": idx.page_id, "coverage": c,
+            "sectionsSupported": session.sections_supported(),
+            "scanning": idx.sections.iter().find(|s| s.scanning).map(|s| s.id.clone()),
+            "nodesTruncated": idx.stats.nodes_truncated,
+            "components": {"indexed": idx.stats.components_indexed, "partial": idx.stats.components_partial, "total": idx.stats.total_components},
+            "sections": idx.sections.iter().take(200).collect::<Vec<_>>(),
+            "otherPages": session.other_pages.keys().collect::<Vec<_>>(),
+        }))
+    }
+
+    pub async fn sections_supported(&self, session_id: Option<&str>) -> bool {
+        let inner = self.inner.lock().await;
+        let sid = Self::resolve_session_id(&inner, session_id);
+        inner.sessions.get(&sid).is_some_and(|s| s.sections_supported())
     }
 
     pub async fn get_index_node(&self, session_id: Option<&str>, node_id: &str) -> Option<crate::bridge::index::IndexNode> {
@@ -972,7 +1192,7 @@ impl BridgeState {
     pub async fn apply_delta(&self, session_id: &str, page: Option<&str>, node_id: &str, delta: &Value) {
         let mut inner = self.inner.lock().await;
         if let Some(session) = inner.sessions.get_mut(session_id) {
-            if session.index.as_ref().is_some_and(|idx| idx.page_id.as_deref() != page) { return; }
+            if !session.activate_page(page) { return; }
             session.invalidate_nodes(&[node_id.to_string()]);
             if let Some(ref mut idx) = session.index {
                 idx.apply_delta(node_id, delta);
@@ -1023,9 +1243,7 @@ impl BridgeState {
         if task.is_some() && target.is_some() && target != Some(sid.as_str()) && Self::checked_session_id(&inner, target)? != sid {
             return Err("taskId is bound to a different Figma tab".into());
         }
-        let session = inner.sessions.get(&sid).ok_or("Task session expired")?;
-        let key = session.document_id.clone().unwrap_or_else(|| sid.clone());
-        let lock = inner.doc_locks.entry(key).or_default().clone();
+        let lock = inner.doc_lock(&sid).ok_or("Task session expired")?;
         Ok((sid, lock, task))
     }
 
@@ -1052,5 +1270,38 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &b));
         assert!(!Arc::ptr_eq(&a, &c));
         assert!(!Arc::ptr_eq(&c, &d));
+    }
+
+    #[tokio::test]
+    async fn the_lock_held_before_the_document_id_arrives_still_covers_the_tab() {
+        let state = BridgeState::new(0);
+        {
+            let mut s = crate::bridge::session::Session::new("t".into(), None);
+            s.last_poll_at = now_ms();
+            state.inner.lock().await.sessions.insert("t".into(), s);
+        }
+        let early = state.tool_target(Some("t"), None, false).await.unwrap().1;
+        let _held = early.clone().write_owned().await;
+        state.inner.lock().await.sessions.get_mut("t").unwrap().document_id = Some("doc".into());
+        let later = state.tool_target(Some("t"), None, false).await.unwrap().1;
+        assert!(Arc::ptr_eq(&early, &later));
+        assert!(later.try_write().is_err(), "a request on the same tab must wait for the first");
+    }
+
+    #[tokio::test]
+    async fn idle_tool_locks_are_pruned_so_sessions_without_a_document_id_do_not_leak() {
+        let state = BridgeState::new(0);
+        for n in 0..5 {
+            let mut s = crate::bridge::session::Session::new(format!("s{n}"), None);
+            s.last_poll_at = now_ms();
+            state.inner.lock().await.sessions.insert(format!("s{n}"), s);
+            drop(state.tool_target(Some(&format!("s{n}")), None, false).await.unwrap());
+        }
+        let held = state.tool_target(Some("s0"), None, false).await.unwrap().1;
+        assert_eq!(state.inner.lock().await.doc_locks.len(), 1, "only the lock in use remains");
+        drop(held);
+        let mut inner = state.inner.lock().await;
+        inner.prune_doc_locks();
+        assert!(inner.doc_locks.is_empty());
     }
 }

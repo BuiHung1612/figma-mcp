@@ -23,6 +23,7 @@ const files = [
   "plugin-src/handlers-write-ops.js",
   "plugin-src/node-reader.js",
   "plugin-src/task-scope.js",
+  "plugin-src/index-scheduler.js",
   "plugin-src/main.js",
 ];
 
