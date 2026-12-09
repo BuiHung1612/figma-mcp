@@ -47,7 +47,7 @@ fn target_path(path: &str, target: &Value, taken: &mut std::collections::HashSet
 fn fan_out(args: &Value) -> Option<Value> {
     let op = super::server::read_operation(args).filter(|o| *o != "batch")?;
     let (key, single, list) = if let Some(l) = args["nodeIds"].as_array() { ("nodeIds", "nodeId", l) }
-        else if let Some(l) = args["queries"].as_array() { ("queries", "query", l) } else { return None };
+        else { ("queries", "query", args["queries"].as_array()?) };
     let mut taken = std::collections::HashSet::new();
     let operations: Vec<Value> = list.iter().map(|target| {
         let mut item = args.clone();
@@ -877,6 +877,68 @@ mod tests {
         assert_eq!((i["operations"][0]["operation"].as_str(), i["operations"][0]["nodeId"].as_str()), (Some("inspect_node"), Some("1:1")));
         assert!(i["operations"][0].get("op").is_none());
         assert!(fan_out(&json!({"operation":"get_spec","nodeId":"1:1"})).is_none());
+    }
+
+    #[test]
+    fn fan_out_writes_one_file_per_target() {
+        let b = fan_out(&json!({"operation":"get_spec","mode":"outline","outputPath":"/var/out/spec.txt","nodeIds":["1:1","1:2","1:1"]})).unwrap();
+        let paths: Vec<_> = b["operations"].as_array().unwrap().iter().map(|o| o["outputPath"].as_str().unwrap().to_string()).collect();
+        assert_eq!(&paths[..2], ["/var/out/spec-1_1.txt", "/var/out/spec-1_2.txt"]);
+        assert_eq!(paths.iter().collect::<std::collections::HashSet<_>>().len(), 3, "{paths:?}");
+    }
+
+    async fn connected_state() -> (crate::bridge::server::BridgeState, tokio::sync::mpsc::UnboundedReceiver<axum::extract::ws::Message>) {
+        let state = crate::bridge::server::BridgeState::new(0);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut session = crate::bridge::session::Session::new("s".into(), None);
+        session.ws_tx = Some(tx);
+        state.inner.lock().await.sessions.insert("s".into(), session);
+        (state, rx)
+    }
+
+    #[tokio::test]
+    async fn batch_caps_in_flight_items_and_ignores_item_level_session_ids() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let (state, mut rx) = connected_state().await;
+        let (current, peak) = (std::sync::Arc::new(AtomicUsize::new(0)), std::sync::Arc::new(AtomicUsize::new(0)));
+        let (responder_state, c, p) = (state.clone(), current.clone(), peak.clone());
+        let responder = tokio::spawn(async move {
+            while let Ok(Some(message)) = tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
+                let request: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                let now = c.fetch_add(1, SeqCst) + 1;
+                p.fetch_max(now, SeqCst);
+                let (state, c, id) = (responder_state.clone(), c.clone(), request["id"].as_str().unwrap().to_string());
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    c.fetch_sub(1, SeqCst);
+                    let mut inner = state.inner.lock().await;
+                    inner.sessions.get_mut("s").unwrap().pending.remove(&id).unwrap().sender.send(Ok(json!({"ok":true}))).unwrap();
+                });
+            }
+        });
+        let ids: Vec<String> = (0..14).map(|i| format!("1:{i}")).collect();
+        let result = figma_read(crate::bridge::BridgeHandle::Direct(state), json!({"operation":"get_css","nodeIds":ids,"sessionId":"s"})).await;
+        let body: Value = serde_json::from_str(result.content[0].text.as_deref().unwrap()).unwrap();
+        assert_eq!(body["results"].as_array().unwrap().len(), 14);
+        assert!(body["results"].as_array().unwrap().iter().all(|r| r["ok"] == true), "{body}");
+        assert!(peak.load(SeqCst) <= MAX_IN_FLIGHT, "peak {}", peak.load(SeqCst));
+        responder.await.unwrap();
+        // An item naming another tab is not allowed to leave the outer call's tab.
+        let (state, _rx) = connected_state().await;
+        let items = json!({"operation":"batch","sessionId":"s","operations":[{"operation":"get_viewport","sessionId":"nope"}]});
+        let state_for_call = crate::bridge::BridgeHandle::Direct(state);
+        let out = tokio::time::timeout(std::time::Duration::from_millis(200), figma_read(state_for_call, items)).await;
+        // No reply from the fake plugin: it timed out waiting on tab "s" instead of failing on "nope".
+        assert!(out.is_err(), "item-level sessionId must not retarget the call");
+    }
+
+    #[tokio::test]
+    async fn batch_rejects_exports_and_alias_spelled_operations() {
+        let state = crate::bridge::server::BridgeState::new(0);
+        for bad in ["export_node", "export_assets", "export_icons", "refresh", "screenshot", "batch"] {
+            let out = figma_read(crate::bridge::BridgeHandle::Direct(state.clone()), json!({"operation":"batch","operations":[{"op":bad}]})).await;
+            assert!(out.content[0].text.as_deref().unwrap().contains("cannot run inside a batch"), "{bad}");
+        }
     }
 
     #[test]

@@ -312,7 +312,6 @@ fn build_tokens(
             }
         }
         for col in cols {
-            let name = col["name"].as_str().unwrap_or("");
             if !in_scope(col) {
                 continue;
             }

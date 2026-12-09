@@ -778,6 +778,14 @@ mod tests {
         assert!(!shares_tab("figma_read", &json!({"operation":"batch","operations":[{"operation":"get_spec","zoomIcons":true}]})));
         assert!(!shares_tab("figma_read", &json!({"operation":"screenshot"})));
         assert!(!shares_tab("figma_write", &json!({})));
+        // Aliases and every exporting operation are exclusive, alone or inside a batch.
+        for op in ["export_node", "exportNode", "export_assets", "export_icons", "export_image", "refresh"] {
+            assert!(!shares_tab("figma_read", &json!({"op": op})), "{op}");
+            assert!(!shares_tab("figma_read", &json!({"action": op})), "{op}");
+            assert!(!shares_tab("figma_read", &json!({"operation":"batch","operations":[{"command": op}]})), "{op}");
+        }
+        assert!(!shares_tab("figma_index", &json!({"operation":"refresh"})));
+        assert!(shares_tab("figma_read", &json!({"op":"get_spec"})));
     }
 
     #[tokio::test]
