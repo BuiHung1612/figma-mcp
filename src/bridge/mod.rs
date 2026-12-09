@@ -89,6 +89,22 @@ impl BridgeHandle {
         }
     }
 
+    pub async fn search_index(&self, session_id: Option<&str>, query: &str, node_type: Option<&str>, limit: usize,
+        root: Option<&str>) -> Option<crate::bridge::index::IndexSearch> {
+        match self {
+            BridgeHandle::Direct(b) => b.search_index(session_id, query, node_type, limit, root).await,
+            BridgeHandle::Proxy(_) => None,
+        }
+    }
+
+    pub async fn index_overview(&self, session_id: Option<&str>) -> Option<serde_json::Value> {
+        match self { BridgeHandle::Direct(b) => b.index_overview(session_id).await, BridgeHandle::Proxy(_) => None }
+    }
+
+    pub async fn sections_supported(&self, session_id: Option<&str>) -> bool {
+        match self { BridgeHandle::Direct(b) => b.sections_supported(session_id).await, BridgeHandle::Proxy(_) => false }
+    }
+
     pub async fn get_index_node(&self, session_id: Option<&str>, node_id: &str) -> Option<crate::bridge::index::IndexNode> {
         match self {
             BridgeHandle::Direct(b) => b.get_index_node(session_id, node_id).await,

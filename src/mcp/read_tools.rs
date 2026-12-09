@@ -212,27 +212,10 @@ pub(super) async fn figma_read(bridge: BridgeHandle, args: Value) -> ToolResult 
         let query = args["query"].as_str().unwrap_or("");
         let node_type = args.get("type").or_else(|| args.get("nodeType")).and_then(Value::as_str);
         let limit = clamp_limit(&args, 30, 100);
-        let stats = bridge.get_index_stats(session_id).await;
-        let indexed_complete = stats.as_ref().is_some_and(|stats| stats.complete);
-        // The index cannot scope to a subtree and may not cover a frame yet, so a
-        // nodeId search, or an empty answer from a partial index, walks the live tree.
-        let results = if op_params.get("id").is_some() { None } else { bridge.search_index_nodes(session_id, query, node_type, limit).await };
-        let nodes: Vec<Value> = results.unwrap_or_default().iter().map(|n| n.search_summary()).collect();
-        if op_params.get("id").is_some() || (nodes.is_empty() && !indexed_complete) {
-            let mut live = json!({"limit": limit, "includeHidden": args["includeHidden"].as_bool().unwrap_or(false)});
-            if let Some(id) = op_params.get("id") { live["id"] = id.clone(); }
-            if !query.is_empty() { live["query"] = json!(query); }
-            if let Some(t) = node_type { live["type"] = json!(t); }
-            // An older plugin without live search keeps the cached answer below.
-            if let Ok(data) = bridge.send_operation("search_nodes", live, session_id).await {
-                return ToolResult::text(json!({"query":query,"nodes":data["results"],"count":data["total"],
-                    "cached":false,"complete":!data["truncated"].as_bool().unwrap_or(false)}).to_string());
-            }
-        }
-        return ToolResult::text(json!({"query":query,"nodes":nodes,"count":nodes.len(),
-            "cached":true,"scope":stats.as_ref().map(|stats| &stats.scopes),
-            "complete":stats.as_ref().is_some_and(|stats| stats.complete),
-            "hint":"Search covers indexed scopes; refresh nodeId to expand a frame."}).to_string());
+        let mut reply = search_nodes_answer(&bridge, session_id, query, node_type, limit,
+            args["includeHidden"].as_bool().unwrap_or(false), op_params.get("id")).await;
+        reply["query"] = json!(query);
+        return ToolResult::text(reply.to_string());
     }
 
 
@@ -257,18 +240,6 @@ pub(super) async fn figma_read(bridge: BridgeHandle, args: Value) -> ToolResult 
                                 data["cached"] = json!(true);
                                 return ToolResult::text(serde_json::to_string(&data).unwrap_or_default());
                             }
-                        } else if operation == "search_nodes" {
-                            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                            let t = args.get("type").and_then(|v| v.as_str());
-                            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(30) as usize;
-                            let matches = idx.search_nodes(q, t, limit);
-                            let res = json!({
-                                "cached": true,
-                                "query": q,
-                                "count": matches.len(),
-                                "nodes": matches
-                            });
-                            return ToolResult::text(serde_json::to_string(&res).unwrap_or_default());
                         } else if operation == "get_node_detail" {
                             let node_id = args.get("nodeId").or_else(|| args.get("id")).and_then(|v| v.as_str());
                             let node_name = args.get("nodeName").or_else(|| args.get("name")).and_then(|v| v.as_str());
@@ -701,6 +672,7 @@ pub(super) async fn figma_index(bridge: BridgeHandle, args: Value) -> ToolResult
                         "status": if cache.as_ref().is_some_and(|c| c["indexReady"] == false) { "stale" } else { "ready" },
                         "pluginConnected": connected,
                         "stats": st,
+                        "index": bridge.index_overview(session_id).await,
                         "cache": cache,
                         "toolTimings": tool_timings,
                     });
@@ -740,27 +712,12 @@ pub(super) async fn figma_index(bridge: BridgeHandle, args: Value) -> ToolResult
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let node_type = args.get("nodeType").and_then(|v| v.as_str());
             let limit = clamp_limit(&args, 30, 100);
-
-            match bridge.search_index_nodes(session_id, query, node_type, limit).await {
-                Some(results) => {
-                    let stats = bridge.get_index_stats(session_id).await;
-                    let results: Vec<Value> = results.iter().map(|n| n.search_summary()).collect();
-                    let out = json!({
-                        "query": query,
-                        "nodeType": node_type,
-                        "count": results.len(),
-                        "cached": true,
-                        "results": results,
-                        "scope": stats.as_ref().map(|stats| &stats.scopes),
-                        "complete": stats.as_ref().is_some_and(|stats| stats.complete),
-                    });
-                    ToolResult::text(out.to_string())
-                }
-                None => {
-                    ToolResult::text(json!({"results":[], "count":0, "scope":[], "complete":false,
-                        "status":"not_indexed", "hint":"Refresh the active page, then read or refresh one frame to expand its scope."}).to_string())
-                }
-            }
+            let mut reply = search_nodes_answer(&bridge, session_id, query, node_type, limit,
+                args["includeHidden"].as_bool().unwrap_or(false), args.get("nodeId")).await;
+            reply["query"] = json!(query);
+            reply["nodeType"] = json!(node_type);
+            reply["results"] = reply["nodes"].clone();
+            ToolResult::text(reply.to_string())
         }
 
         "search_components" => {
@@ -848,6 +805,23 @@ pub(super) async fn figma_index(bridge: BridgeHandle, args: Value) -> ToolResult
                 return ToolResult::error("Figma plugin not connected. Run the plugin in Figma first.");
             }
 
+            // A section-capable plugin re-queues its background scan and answers at once; progress
+            // is in `index` (status). nodeId re-scans just that section.
+            if bridge.sections_supported(session_id).await && args.get("depth").is_none() {
+                let mut params = json!({});
+                match args.get("nodeId").or_else(|| args.get("id")) {
+                    Some(id) => params["id"] = id.clone(),
+                    None => params["all"] = json!(true),
+                }
+                return match bridge.send_operation("index_refresh", params, session_id).await {
+                    Ok(queued) => ToolResult::text(serde_json::to_string_pretty(&json!({
+                        "success": true, "queued": queued, "index": bridge.index_overview(session_id).await,
+                        "message": "Background re-scan queued; sections finish one at a time. Check operation='status' for progress."
+                    })).unwrap_or_default()),
+                    Err(e) => ToolResult::error(format!("Index refresh failed: {}", e)),
+                };
+            }
+
             // Trigger index_scan operation on the plugin
             let start_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
             let mut params = json!({"deferComponents": args["includeComponents"] != true});
@@ -906,6 +880,34 @@ pub(super) async fn figma_index(bridge: BridgeHandle, args: Value) -> ToolResult
         }
 
         _ => ToolResult::error(format!("Unknown index operation: '{}'. Available: index_status, search_nodes, search_components, search_styles, search_variables, subtree, typography, refresh", operation)),
+    }
+}
+
+/// One answer for both search_nodes entry points. `cached:true` only when every section the
+/// search covers is scanned and clean; otherwise the live tree answers, and an index hit list is
+/// only the fallback (flagged stale) when the plugin cannot.
+async fn search_nodes_answer(bridge: &BridgeHandle, session_id: Option<&str>, query: &str, node_type: Option<&str>,
+    limit: usize, include_hidden: bool, root: Option<&Value>) -> Value {
+    let root_id = root.and_then(Value::as_str);
+    let index = bridge.search_index(session_id, query, node_type, limit, root_id).await;
+    let coverage = index.as_ref().map(|i| json!(i.coverage));
+    let page_id = index.as_ref().and_then(|i| i.page_id.clone());
+    let summaries: Vec<Value> = index.as_ref().map(|i| i.nodes.iter().map(|n| n.search_summary()).collect()).unwrap_or_default();
+    if index.as_ref().is_some_and(|i| i.coverage.complete) {
+        return json!({"nodes":summaries,"count":summaries.len(),"cached":true,"complete":true,
+            "coverage":coverage,"pageId":page_id});
+    }
+    let mut live = json!({"limit": limit, "includeHidden": include_hidden});
+    if let Some(id) = root { live["id"] = id.clone(); }
+    if !query.is_empty() { live["query"] = json!(query); }
+    if let Some(t) = node_type { live["type"] = json!(t); }
+    match bridge.send_operation("search_nodes", live, session_id).await {
+        Ok(data) => json!({"nodes":data["results"],"count":data["total"],"cached":false,
+            "complete":!data["truncated"].as_bool().unwrap_or(false),"coverage":coverage,"pageId":page_id,
+            "hint":"The index does not cover this scope completely yet, so the live tree answered."}),
+        Err(_) => json!({"nodes":summaries,"count":summaries.len(),"cached":false,"complete":false,"stale":true,
+            "coverage":coverage,"pageId":page_id,
+            "hint":"Hits come from a partial or stale index and may miss nodes; the live search was unavailable."}),
     }
 }
 
