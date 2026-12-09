@@ -2,6 +2,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
+/// Case-insensitive `contains` for a query already lowercased. ASCII queries compare bytes without
+/// allocating (a search walks every indexed node); anything else falls back to lowercasing.
+fn contains_ci(hay: &str, q_lower: &str) -> bool {
+    if !q_lower.is_ascii() { return hay.to_lowercase().contains(q_lower); }
+    let (h, q) = (hay.as_bytes(), q_lower.as_bytes());
+    q.is_empty() || q.len() <= h.len() && h.windows(q.len()).any(|w| w.eq_ignore_ascii_case(q))
+}
+
 fn node_snapshot(node: &Value) -> Value {
     node.as_object().map(|obj| Value::Object(obj.iter().filter(|(key, _)| key.as_str() != "children")
         .map(|(key, value)| (key.clone(), value.clone())).collect())).unwrap_or(Value::Null)
@@ -946,11 +954,11 @@ impl FigmaIndex {
                 if root.is_some_and(|r| !self.is_within(&n.id, r)) { return false; }
                 if let Some(t) = node_type { if !n.node_type.eq_ignore_ascii_case(t) { return false; } }
                 q.is_empty()
-                    || n.name.to_lowercase().contains(&q)
-                    || n.characters.as_deref().map(|c| c.to_lowercase().contains(&q)).unwrap_or(false)
-                    || n.component_name.as_deref().is_some_and(|c| c.to_lowercase().contains(&q))
-                    || n.fill.as_deref().is_some_and(|c| c.to_lowercase().contains(&q))
-                    || n.variables.iter().any(|v| v.to_lowercase().contains(&q))
+                    || contains_ci(&n.name, &q)
+                    || n.characters.as_deref().is_some_and(|c| contains_ci(c, &q))
+                    || n.component_name.as_deref().is_some_and(|c| contains_ci(c, &q))
+                    || n.fill.as_deref().is_some_and(|c| contains_ci(c, &q))
+                    || n.variables.iter().any(|v| contains_ci(v, &q))
             })
             .collect();
         // HashMap order is random; sort so repeated searches return the same page.
@@ -1443,6 +1451,14 @@ mod section_tests {
         scan(&mut idx, "s2", 2, &footer());
         assert!(idx.coverage(None).complete, "every section rescanned: the page is whole again");
         assert!(!idx.dirty);
+    }
+
+    #[test]
+    fn contains_ci_matches_like_lowercasing() {
+        assert!(contains_ci("Frequently Asked Questions", "asked q"));
+        assert!(contains_ci("ABC", "abc") && contains_ci("abc", "") && !contains_ci("ab", "abc"));
+        assert!(contains_ci("Ünï Straße", "ünï") && !contains_ci("Ünï", "uni"), "non-ASCII queries use lowercasing");
+        assert!(contains_ci("Ünï Hello", "hello"), "ASCII query inside non-ASCII text");
     }
 
     #[test]
