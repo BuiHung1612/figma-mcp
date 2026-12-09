@@ -943,9 +943,14 @@ handlers.get_styles = async function() {
 handlers.get_local_components = async function() {
   var comps = [], sets = [];
   var pages = figma.root.children || [];
+  // loadAsync on every page can outlast the 60s operation timeout on a big file; stop at a
+  // budget and return what was found, flagged partial, instead of timing out with nothing.
+  var deadline = Date.now() + 40000, partial = false, pagesScanned = 0;
   for (var pi = 0; pi < pages.length; pi++) {
+    if (Date.now() > deadline) { partial = true; break; }
     var page = pages[pi];
     if (typeof page.loadAsync === "function") await page.loadAsync();
+    pagesScanned++;
     // Cursor stack avoids recursion and copying all descendants at once.
     var stack = [{ children: page.children || [], next: 0 }];
     var visited = 0, sliceStart = Date.now();
@@ -964,9 +969,11 @@ handlers.get_local_components = async function() {
       if (++visited % 100 === 0 || Date.now() - sliceStart >= 8) {
         await yieldToUI(0);
         sliceStart = Date.now();
+        if (Date.now() > deadline) { partial = true; break; }
       }
     }
     await yieldToUI(0);
+    if (partial) break;
   }
 
   function readPropertyDefinitions(n) {
@@ -1028,6 +1035,9 @@ handlers.get_local_components = async function() {
     components: componentList,
     componentSets: componentSets,
     total: componentList.length + componentSets.length,
+    partial: partial || undefined,
+    pagesScanned: partial ? pagesScanned : undefined,
+    pagesTotal: partial ? pages.length : undefined,
   };
 };
 
@@ -1205,12 +1215,15 @@ handlers.getUnmappedComponents = handlers.get_unmapped_components;
 handlers.export_assets = async function(params) {
   var id = params ? (params.id || params.nodeId) : null;
   var targetNode = null;
-  if (id) targetNode = await findNodeByIdAsync(id);
-  if (!targetNode) {
+  if (id) {
+    targetNode = await findNodeByIdAsync(id);
+    if (!targetNode) throw new Error("Node " + id + " not found");
+  } else {
     var sel = figma.currentPage.selection;
-    targetNode = sel && sel.length > 0 ? sel[0] : figma.currentPage;
+    // Walking the whole page synchronously can freeze Figma on a large file; ask for a frame.
+    if (!sel || !sel.length) throw new Error("export_assets needs a nodeId or a selected frame; it does not scan the whole page");
+    targetNode = sel[0];
   }
-  if (!targetNode) throw new Error("No node found to export assets from");
 
   var icons = [];
   var images = [];
@@ -1279,8 +1292,10 @@ handlers.export_assets = async function(params) {
   }
 
   var nodesToInspect = [];
+  var ASSET_VISIT_CAP = 20000, assetVisited = 0, assetWalkTruncated = false;
   function collectAssetNodes(nd, depth) {
     if (!nd || nd.visible === false || depth > 20) return;
+    if (++assetVisited > ASSET_VISIT_CAP) { assetWalkTruncated = true; return; }
     if (isVectorIcon(nd)) {
       nodesToInspect.push({ node: nd, kind: "icon" });
       return;
@@ -1358,7 +1373,8 @@ handlers.export_assets = async function(params) {
     totalImages: images.length,
     inspected: exportLimit,
     discovered: nodesToInspect.length,
-    truncated: nodesToInspect.length > exportLimit,
+    truncated: nodesToInspect.length > exportLimit || assetWalkTruncated,
+    traversalTruncated: assetWalkTruncated || undefined,
     failures: failures,
     icons: icons,
     images: images

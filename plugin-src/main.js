@@ -484,19 +484,27 @@ function requestWatchdogMs(request) {
   return op === "screenshot" || op === "scan_design" || op === "export_image" || op === "batch" ? 90000 : 60000;
 }
 
+var HUNG_GRACE_MS = 60000;
 var pluginRequestTail = Promise.resolve();
 figma.ui.onmessage = function(request) {
   // A hot reload must not wait behind a stuck request: it is the way out of one.
   if (request && request.type === "EVAL_MAIN_CODE") return handlePluginRequest(request);
   var result = pluginRequestTail.then(function() {
     return new Promise(function(resolve, reject) {
+      var grace;
+      // Past the bridge timeout the handler may still be mid-way through Figma API calls, so the
+      // next request waits for it to settle; only a handler still silent after the grace period
+      // is declared hung and the queue moves on.
       var watchdog = setTimeout(function() {
-        console.warn("[figma-rust-mcp] " + (request && request.operation) + " still running after bridge timeout; continuing queue");
-        resolve();
+        console.warn("[figma-rust-mcp] " + (request && request.operation) + " still running after bridge timeout; holding the queue until it settles");
+        grace = setTimeout(function() {
+          console.warn("[figma-rust-mcp] " + (request && request.operation) + " is hung; continuing queue");
+          resolve();
+        }, HUNG_GRACE_MS);
       }, requestWatchdogMs(request));
       handlePluginRequest(request).then(
-        function(v) { clearTimeout(watchdog); resolve(v); },
-        function(e) { clearTimeout(watchdog); reject(e); });
+        function(v) { clearTimeout(watchdog); clearTimeout(grace); resolve(v); },
+        function(e) { clearTimeout(watchdog); clearTimeout(grace); reject(e); });
     });
   });
   pluginRequestTail = result.catch(function() {});
