@@ -31,6 +31,11 @@
 - A `get_local_components` scan cut at its 40s budget (`partial: true`) is no longer cached as the whole catalogue. It reports `nextPage` (continue with `fromPage`); `search_components`, `figma_read rules` and `scaffold` continue it and say `complete:false`/INCOMPLETE/`componentsPartial` when pages are still missing, and `get_unmapped_components` reports `partialComponents`.
 - Token CSS names are one rule on both sides: `get_design_context` emits the collection-prefixed `var(--brand-primary)` the token export declares when two collections define a name, a `collection` filter no longer changes the exported names, and `get_variables` returns each variable's `cssName`. `figma_prepare_design` keeps names two collections define differently by `Collection/name` (`qualifiedTokens`) instead of dropping them.
 - Token names with non-ASCII letters match between the plugin and the exporter: both keep letters, digits and combining marks (Devanagari viramas, Thai vowels) and drop symbols; before, the exporter dropped marks and the plugin's fallback dropped uncased scripts. A shared fixture (`tests/fixtures/token-names.json`) runs through both.
+- `figma_verify_ui` `measureSnippet` reads text through nested inline elements: `<p><span>a<br>b</span></p>` is "a b" (was "ab") and `x<a>link<br>more</a>y` is "xlink morey"; adjacent inline elements get a space only when the source has one.
+- `nodeIds`/`queries` fan-out file names never differ only by case (`Header`/`header` collided on case-insensitive filesystems).
+- A `get_spec` read saved with `outputPath` that the plugin cut at its 50000-node budget now returns `truncated: true` and the notice in the JSON, not only in the file.
+- `read_nodes` resolves variable modes once per read (the resolver map rides the cursor), fetches library variables 16 at a time, and spends at most 3s per page; when it could not resolve every mode it returns `modesUnresolved: true` (also in `coverage` and the outline header) instead of silently showing default modes.
+- The per-document tab lock no longer splits when the `documentId` arrives after the tab registered (a request in flight kept one lock while the next took another), and idle locks are pruned so tabs without a `documentId` do not leak an entry each.
 
 ## [10.2.0] — 2026-12-09
 

@@ -345,6 +345,26 @@ pub struct BridgeInner {
 }
 
 impl BridgeInner {
+    /// Drop tool locks nobody holds or waits for; a tab that comes back gets a fresh one. Without
+    /// this every session that never reported a documentId would leave an entry behind.
+    pub fn prune_doc_locks(&mut self) {
+        self.doc_locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+
+    /// The tool lock of a session's document (tabs of one file share it). The key is the
+    /// documentId, or the session id until that arrives; when it arrives, the lock already in
+    /// use under the session id moves to the document key, so a request holding it and a later
+    /// request on the same tab still exclude each other.
+    pub fn doc_lock(&mut self, sid: &str) -> Option<Arc<tokio::sync::RwLock<()>>> {
+        self.prune_doc_locks();
+        let document_id = self.sessions.get(sid)?.document_id.clone();
+        let Some(key) = document_id else { return Some(self.doc_locks.entry(sid.to_string()).or_default().clone()) };
+        if !self.doc_locks.contains_key(&key) {
+            if let Some(early) = self.doc_locks.remove(sid) { self.doc_locks.insert(key.clone(), early); }
+        }
+        Some(self.doc_locks.entry(key).or_default().clone())
+    }
+
     /// Drop idle disconnected sessions (and their tasks) at most every 30s.
     pub fn expire_sessions(&mut self, now: u64) {
         if now.saturating_sub(self.last_cleanup_at) <= 30_000 { return; }
@@ -353,6 +373,7 @@ impl BridgeInner {
             s.is_connected() || !s.queue.is_empty() || !s.pending.is_empty()
                 || now.saturating_sub(s.last_poll_at.max(s.disconnected_at)) < super::session::SESSION_EXPIRE_MS
         });
+        self.prune_doc_locks();
         let sessions: std::collections::HashSet<_> = self.sessions.keys().cloned().collect();
         self.tasks.retain(|_, task| sessions.contains(&task.session_id));
     }
@@ -1071,9 +1092,7 @@ impl BridgeState {
         if task.is_some() && target.is_some() && target != Some(sid.as_str()) && Self::checked_session_id(&inner, target)? != sid {
             return Err("taskId is bound to a different Figma tab".into());
         }
-        let session = inner.sessions.get(&sid).ok_or("Task session expired")?;
-        let key = session.document_id.clone().unwrap_or_else(|| sid.clone());
-        let lock = inner.doc_locks.entry(key).or_default().clone();
+        let lock = inner.doc_lock(&sid).ok_or("Task session expired")?;
         Ok((sid, lock, task))
     }
 
@@ -1100,5 +1119,38 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &b));
         assert!(!Arc::ptr_eq(&a, &c));
         assert!(!Arc::ptr_eq(&c, &d));
+    }
+
+    #[tokio::test]
+    async fn the_lock_held_before_the_document_id_arrives_still_covers_the_tab() {
+        let state = BridgeState::new(0);
+        {
+            let mut s = crate::bridge::session::Session::new("t".into(), None);
+            s.last_poll_at = now_ms();
+            state.inner.lock().await.sessions.insert("t".into(), s);
+        }
+        let early = state.tool_target(Some("t"), None, false).await.unwrap().1;
+        let _held = early.clone().write_owned().await;
+        state.inner.lock().await.sessions.get_mut("t").unwrap().document_id = Some("doc".into());
+        let later = state.tool_target(Some("t"), None, false).await.unwrap().1;
+        assert!(Arc::ptr_eq(&early, &later));
+        assert!(later.try_write().is_err(), "a request on the same tab must wait for the first");
+    }
+
+    #[tokio::test]
+    async fn idle_tool_locks_are_pruned_so_sessions_without_a_document_id_do_not_leak() {
+        let state = BridgeState::new(0);
+        for n in 0..5 {
+            let mut s = crate::bridge::session::Session::new(format!("s{n}"), None);
+            s.last_poll_at = now_ms();
+            state.inner.lock().await.sessions.insert(format!("s{n}"), s);
+            drop(state.tool_target(Some(&format!("s{n}")), None, false).await.unwrap());
+        }
+        let held = state.tool_target(Some("s0"), None, false).await.unwrap().1;
+        assert_eq!(state.inner.lock().await.doc_locks.len(), 1, "only the lock in use remains");
+        drop(held);
+        let mut inner = state.inner.lock().await;
+        inner.prune_doc_locks();
+        assert!(inner.doc_locks.is_empty());
     }
 }
