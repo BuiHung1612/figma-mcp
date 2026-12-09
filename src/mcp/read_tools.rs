@@ -74,7 +74,10 @@ fn without(value: impl serde::Serialize, keys: &[&str]) -> Value {
 fn target_path(path: &str, target: &Value, taken: &mut std::collections::HashSet<String>) -> String {
     let raw = target.as_str().unwrap_or("item");
     let mut safe: String = raw.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).take(40).collect();
-    if !taken.insert(safe.clone()) { safe = format!("{safe}-{}", taken.len()); taken.insert(safe.clone()); }
+    // Compared lower-cased: `Header` and `header` are one file on a case-insensitive filesystem.
+    let base = safe.clone();
+    let mut n = taken.len();
+    while !taken.insert(safe.to_lowercase()) { n += 1; safe = format!("{base}-{n}"); }
     let p = std::path::Path::new(path);
     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
     let name = match p.extension().and_then(|e| e.to_str()) { Some(ext) => format!("{stem}-{safe}.{ext}"), None => format!("{stem}-{safe}") };
@@ -908,6 +911,16 @@ pub(super) async fn figma_index(bridge: BridgeHandle, args: Value) -> ToolResult
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fan_out_file_names_never_differ_only_by_case() {
+        let mut taken = std::collections::HashSet::new();
+        let names: Vec<String> = ["Header", "header", "HEADER", "header-2", "x"].iter()
+            .map(|t| super::target_path("/tmp/out.json", &json!(t), &mut taken)).collect();
+        let lower: std::collections::HashSet<_> = names.iter().map(|n| n.to_lowercase()).collect();
+        assert_eq!(lower.len(), names.len(), "{names:?}");
+        assert!(names[0].ends_with("out-Header.json"));
+    }
+
     #[test]
     fn continuation_pages_merge_without_duplicates_and_keep_partial_state() {
         let mut data = json!({"components": [{"id": "1:1"}, {"id": "1:2"}], "componentSets": [], "partial": true, "nextPage": 2, "pagesScanned": 2, "pagesTotal": 5});

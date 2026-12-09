@@ -154,9 +154,12 @@ fn measure_snippet(selector: &str) -> String {
   const computedStyles = Object.fromEntries(keys.map(k => [k, cs.getPropertyValue(k)]));
   const all = [el, ...el.querySelectorAll("*")];
   // An element whose children are all inline (br, span, b, ...) is one text, so <p>a<br>b</p> reads "a b";
-  // otherwise only its own text nodes count and block children report themselves.
+  // otherwise only its own text nodes count and block children report themselves. The walk is
+  // recursive so a <br> inside <span>/<a> still breaks the line; adjacent inline elements join
+  // without a space unless the source has one ("<b>a</b><i>b</i>" is "ab", "<b>a</b> <i>b</i>" is "a b").
   const inline = "br,wbr,span,b,strong,em,i,a,small,sup,sub,u,s,mark,code,abbr,label";
-  const flat = n => [...n.childNodes].map(c => c.nodeName === "BR" ? " " : c.textContent).join("").replace(/\s+/g, " ").trim();
+  const walk = n => n.nodeType === 3 ? n.textContent : n.nodeName === "BR" ? " " : [...n.childNodes].map(walk).join("");
+  const flat = n => [...n.childNodes].map(walk).join("").replace(/\s+/g, " ").trim();
   const isText = n => !!n && flat(n) !== "" && [...n.children].every(c => c.matches(inline));
   const own = n => [...n.childNodes].filter(c => c.nodeType === 3).map(c => c.textContent.trim()).filter(Boolean);
   const texts = all.flatMap(n => isText(n) ? (n !== el && isText(n.parentElement) ? [] : [flat(n)]) : own(n));
@@ -732,10 +735,40 @@ mod scaffold_tests {
 
 #[cfg(test)]
 mod tests {
+    /// Runs the page snippet in boa against a tiny DOM, checking only the text list.
+    fn texts(markup: &str) -> String {
+        let dom = r##"
+            const t = s => ({ nodeType: 3, nodeName: "#text", textContent: s });
+            const el = (tag, kids = []) => {
+              const n = { nodeType: 1, nodeName: tag.toUpperCase(), tag, childNodes: kids, parentElement: null,
+                children: kids.filter(k => k.nodeType === 1) };
+              kids.forEach(k => { k.parentElement = n; });
+              n.matches = sel => sel.split(",").map(x => x.trim()).includes(tag);
+              n.closest = () => null; n.querySelector = () => null;
+              n.querySelectorAll = () => { const out = []; const w = x => x.children.forEach(c => { out.push(c); w(c); }); w(n); return out; };
+              n.getBoundingClientRect = () => ({ width: 0, height: 0 });
+              return n;
+            };
+            const root = MARKUP;
+            const document = { querySelector: () => root };
+            const getComputedStyle = () => ({ getPropertyValue: () => "", boxShadow: "none" });
+            JSON.stringify(SNIPPET.rendered.texts)
+        "##;
+        let script = dom.replace("MARKUP", markup).replace("SNIPPET", &super::measure_snippet("#root"));
+        let mut context = boa_engine::Context::default();
+        let value = context.eval(boa_engine::Source::from_bytes(&script)).unwrap();
+        value.to_string(&mut context).unwrap().to_std_string_escaped()
+    }
+
     #[test]
-    fn measure_snippet_reads_text_through_br_and_inline_children() {
-        let js = super::measure_snippet("#card");
-        assert!(js.contains(r#"c.nodeName === "BR" ? " ""#) && js.contains("const isText"), "{js}");
-        assert!(js.contains(r"replace(/\s+/g"), "{js}");
+    fn measure_snippet_reads_text_through_nested_inline_elements_and_br() {
+        // <p><span>a<br>b</span></p>: the <br> is inside an inline child.
+        assert_eq!(texts(r#"el("p", [el("span", [t("a"), el("br"), t("b")])])"#), r#"["a b"]"#);
+        // x<a>link<br>more</a>y: the break becomes a space, nothing else is inserted.
+        assert_eq!(texts(r#"el("p", [t("x"), el("a", [t("link"), el("br"), t("more")]), t("y")])"#), r#"["xlink morey"]"#);
+        // Adjacent inline elements join without a space unless the source has one.
+        assert_eq!(texts(r#"el("p", [el("b", [t("a")]), el("i", [t("b")])])"#), r#"["ab"]"#);
+        assert_eq!(texts(r#"el("p", [el("b", [t("a")]), t(" "), el("i", [t("b")])])"#), r#"["a b"]"#);
+        assert_eq!(texts(r#"el("p", [t("line1"), el("br"), t("line2")])"#), r#"["line1 line2"]"#);
     }
 }
