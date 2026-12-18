@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { score } from './codegen-accuracy.mjs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { score, waitForChromePort } from './codegen-accuracy.mjs';
 
 const layer = (id, attrs = {}) => ({ id, size: { width: 10, height: 20 }, ...attrs });
 const result = (id, attrs = {}) => ({ id, visible: true, width: 10, height: 20, ...attrs });
@@ -44,4 +47,31 @@ test('unmeasurable computed values do not accidentally pass through a null or Na
   const report = score(layer('root', { type: 'TEXT', text: { fontFamily: 'Lato', fontSize: 16, lineHeight: '150%' } }),
     [result('root', { fontSize: 16, lineHeight: null })]);
   assert.deepEqual(report.misses.map(x => x.group), ['lineHeight']);
+});
+
+async function tempProfile(t) {
+  const path = await mkdtemp(join(tmpdir(), 'codegen-startup-test-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  return path;
+}
+
+test('DevToolsActivePort is polled even with empty Chrome stderr', async t => {
+  const path = await tempProfile(t);
+  const status = { log: '' };
+  const file = join(path, 'DevToolsActivePort');
+  await writeFile(file, '456'); // partial write, cannot connect yet
+  const waiting = waitForChromePort(path, status, 2000);
+  await writeFile(file, '45678\n/devtools/browser/test\n');
+  assert.equal(await waiting, 45678);
+});
+
+test('Chrome stderr is the fallback and only accepts a valid loopback port', async t => {
+  const path = await tempProfile(t);
+  assert.equal(await waitForChromePort(path, { log: 'DevTools listening on ws://127.0.0.1:43900/devtools/browser/test' }), 43900);
+  await assert.rejects(waitForChromePort(path, { log: 'DevTools listening on ws://127.0.0.1:99999/devtools/browser/test' }, 15), /Timed out/);
+});
+
+test('a Chrome child exit is reported without waiting for the full startup timeout', async t => {
+  const path = await tempProfile(t);
+  await assert.rejects(waitForChromePort(path, { log: '', exit: 'SIGTERM' }), /Chrome exited \(SIGTERM\)/);
 });
