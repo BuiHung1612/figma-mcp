@@ -2,6 +2,9 @@
 // No module system used: files are plain JS sharing a single scope when concatenated.
 import { readFileSync, writeFileSync } from "fs";
 
+// Windows Git can check out text with CRLF; the generated runtime is always LF.
+const readText = (file) => readFileSync(file, "utf8").replace(/\r\n/g, "\n");
+
 const { version } = JSON.parse(readFileSync("package.json", "utf8"));
 const cargoVersion = readFileSync("Cargo.toml", "utf8").match(/^version\s*=\s*"([^"]+)"/m)?.[1];
 if (version !== cargoVersion) throw new Error(`Version mismatch: package.json ${version}, Cargo.toml ${cargoVersion}`);
@@ -33,18 +36,18 @@ const banner = `// figma-rust-mcp — Figma Plugin main thread v${version}
 `;
 
 const parts = files.map(f => {
-  const content = readFileSync(f, "utf8");
+  const content = readText(f);
   return `\n// ── ${f} ──\n${content}`;
 });
 
 const output = (banner + parts.join("\n")).replace(/\{\{PLUGIN_VERSION\}\}/g, version);
 
 const uiPath = "plugin-runtime/ui.html";
-const ui = readFileSync(uiPath, "utf8").replace(/(<span class="brand-ver"[^>]*>)[^<]*(<\/span>)/,
+const ui = readText(uiPath).replace(/(<span class="brand-ver"[^>]*>)[^<]*(<\/span>)/,
   `$1v${version}$2`);
 if (!ui.includes(`id="runtime-version">v${version}</span>`)) throw new Error("Missing runtime version badge");
 if (process.argv.includes('--check')) {
-  if (readFileSync("plugin-runtime/code.js", "utf8") !== output || readFileSync(uiPath, "utf8") !== ui) {
+  if (readText("plugin-runtime/code.js") !== output || readText(uiPath) !== ui) {
     throw new Error("Plugin bundle is stale; run npm run build:plugin");
   }
 } else {
