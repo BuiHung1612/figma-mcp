@@ -602,8 +602,12 @@ impl FigmaIndex {
 
     /// Is `id` at or below `root`?
     pub fn is_within(&self, id: &str, root: &str) -> bool {
+        self.is_within_steps(id, root, self.nodes.len() + 1)
+    }
+
+    fn is_within_steps(&self, id: &str, root: &str, steps: usize) -> bool {
         let mut cur = id;
-        for _ in 0..self.nodes.len() + 1 {
+        for _ in 0..steps {
             if cur == root { return true; }
             match self.nodes.get(cur).and_then(|n| n.parent_id.as_deref()) { Some(p) => cur = p, None => return false }
         }
@@ -947,11 +951,22 @@ impl FigmaIndex {
 
     /// `search_nodes` restricted to the subtree of `root`.
     pub fn search_nodes_in(&self, query: &str, node_type: Option<&str>, limit: usize, root: Option<&str>) -> Vec<&IndexNode> {
+        if limit == 0 { return vec![]; }
         let q = query.to_lowercase();
+        // Locate exactly the same subtree as is_within. Siblings can reuse a
+        // parent's result, including a miss. Consuming the first step at the
+        // node leaves the same cycle/depth budget for every visited parent.
+        let mut parents_in_scope = HashMap::new();
         let mut matches: Vec<&IndexNode> = self.nodes.values()
             .filter(|n| {
+                let n = *n;
                 if self.pending_nodes.contains(&n.id) { return false; }
-                if root.is_some_and(|r| !self.is_within(&n.id, r)) { return false; }
+                if let Some(root) = root {
+                    let in_scope = n.id == root || n.parent_id.as_deref().is_some_and(|parent| {
+                        *parents_in_scope.entry(parent).or_insert_with(|| self.is_within_steps(parent, root, self.nodes.len()))
+                    });
+                    if !in_scope { return false; }
+                }
                 if let Some(t) = node_type { if !n.node_type.eq_ignore_ascii_case(t) { return false; } }
                 q.is_empty()
                     || contains_ci(&n.name, &q)
@@ -961,18 +976,18 @@ impl FigmaIndex {
                     || n.variables.iter().any(|v| contains_ci(v, &q))
             })
             .collect();
-        // HashMap order is random; sort so repeated searches return the same page.
-        matches.sort_unstable_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-        matches.truncate(limit);
+        // HashMap order is random. Select the requested prefix in linear time,
+        // then sort only those hits using the same total (name, id) ordering.
+        let order = |a: &&IndexNode, b: &&IndexNode| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id));
+        if matches.len() > limit {
+            matches.select_nth_unstable_by(limit, order);
+            matches.truncate(limit);
+        }
+        matches.sort_unstable_by(order);
         matches
     }
 
     pub fn get_node(&self, id: &str) -> Option<&IndexNode> { self.nodes.get(id).filter(|_| !self.pending_nodes.contains(id)) }
-
-    pub fn get_node_by_name(&self, name: &str) -> Option<&IndexNode> {
-        let q = name.to_lowercase();
-        self.nodes.values().find(|n| !self.pending_nodes.contains(&n.id) && n.name.to_lowercase() == q)
-    }
 
     pub fn search_components(&self, name: &str, limit: usize) -> Vec<&IndexComponent> {
         let q = name.to_lowercase();
@@ -1331,6 +1346,43 @@ mod tests {
         let summary = idx.nodes["keep"].search_summary();
         assert_eq!(summary["characters"].as_str().unwrap().chars().count(), 201);
         assert!(summary.get("fills").is_none() && summary.get("full_data").is_none());
+    }
+
+    #[test]
+    fn search_top_hits_keep_the_same_order_at_all_limits() {
+        let mut idx = FigmaIndex::default();
+        for id in (0..30).rev() {
+            idx.upsert_node(&json!({ "id": format!("{id:02}"), "name": match id % 3 {
+                0 => "Button A", 1 => "Button B", _ => "Button C"
+            }, "type": "FRAME" }));
+        }
+        idx.pending_nodes.insert("00".into());
+        let expected: Vec<String> = (0..3).flat_map(|rem| (1..30).filter(move |id| id % 3 == rem)
+            .map(|id| format!("{id:02}"))).collect();
+        for limit in [0, 1, 3, 8, 9, 10, 25, 29, 30, usize::MAX] {
+            let hits: Vec<&str> = idx.search_nodes("BUTTON", Some("frame"), limit).iter().map(|n| n.id.as_str()).collect();
+            assert_eq!(hits, expected[..limit.min(expected.len())]);
+        }
+    }
+
+    #[test]
+    fn search_scope_matches_parent_walk_even_with_missing_parents_and_cycles() {
+        let mut idx = FigmaIndex::default();
+        for (id, parent) in [
+            ("root", None), ("shared", Some("root")), ("a", Some("shared")), ("b", Some("shared")),
+            ("orphan", Some("missing")), ("cycle-a", Some("cycle-b")), ("cycle-b", Some("cycle-a")),
+            ("cycle-child", Some("cycle-a")), ("self-cycle", Some("self-cycle")),
+        ] {
+            idx.upsert_node(&json!({ "id": id, "name": "Button", "type": "FRAME", "parentId": parent }));
+        }
+        idx.pending_nodes.insert("a".into());
+        for root in ["root", "shared", "missing", "cycle-a", "self-cycle", "unknown"] {
+            let mut expected: Vec<&str> = idx.nodes.values().filter(|n| !idx.pending_nodes.contains(&n.id)
+                && idx.is_within(&n.id, root)).map(|n| n.id.as_str()).collect();
+            expected.sort_unstable();
+            let hits: Vec<&str> = idx.search_nodes_in("", None, 99, Some(root)).iter().map(|n| n.id.as_str()).collect();
+            assert_eq!(hits, expected, "root {root}");
+        }
     }
 
     #[test]

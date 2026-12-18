@@ -1,7 +1,7 @@
 {
   "name": "figma-rust-mcp",
-  "version": "10.3.0",
-  "description": "Claude Code to Figma — Bidirectional MCP bridge. AI draws UI on Figma canvas, reads designs back. Works with Claude, Cursor, VS Code, Windsurf, Antigravity. No API key needed.",
+  "version": "10.4.0",
+  "description": "Local Rust MCP for Figma Desktop. Inspect and edit designs. Export HTML, tokens, and assets.",
   "mcpName": "io.github.BuiHung1612/figma-rust-mcp",
   "type": "module",
   "bin": {
@@ -17,10 +17,12 @@
     "build": "npm run build:plugin && cargo build --release",
     "build:plugin": "node scripts/build-plugin.js",
     "test": "./scripts/test-rust-mcp.sh",
-    "test:tokens": "node --test scripts/test-plugin-tokens.mjs scripts/test-plugin-write.mjs && cargo test",
+    "test:tokens": "npm run test:plugin && cargo test",
     "dev": "cargo run",
     "test:sessions": "cargo build && node --test scripts/test-bridge-sessions.mjs",
-    "accuracy": "cargo build && node scripts/codegen-accuracy.mjs"
+    "accuracy": "cargo build && node scripts/codegen-accuracy.mjs",
+    "test:plugin": "node --test scripts/test-plugin-tokens.mjs scripts/test-plugin-write.mjs scripts/test-plugin-index.mjs scripts/test-plugin-queue.mjs scripts/test-plugin-update.mjs scripts/test-managed-update.mjs",
+    "test:fidelity": "node --test scripts/test-codegen-accuracy.mjs && node scripts/codegen-accuracy.mjs --min 98 --min-coverage 100"
   },
   "engines": {
     "node": ">=18"
@@ -60,5 +62,9 @@
   },
   "dependencies": {
     "jsonc-parser": "^3.3.1"
+  },
+  "devDependencies": {
+    "@fontsource/lato": "5.2.7",
+    "tailwindcss": "3.4.17"
   }
 }

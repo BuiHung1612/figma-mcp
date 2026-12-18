@@ -193,6 +193,27 @@
       align-items: center;
       justify-content: center;
     }
+    #update-menu-btn.needs-attention { background: var(--yellow); }
+    .update-panel {
+      background: var(--surface-card);
+      border: var(--border);
+      border-radius: var(--radius-md);
+      box-shadow: var(--shadow-sm);
+      flex: 0 0 auto;
+      max-height: 126px;
+      overflow: auto;
+      padding: 6px 8px;
+    }
+    .update-panel[hidden], .update-panel [hidden] { display: none; }
+    .update-panel p { color: var(--text-secondary); overflow-wrap: anywhere; }
+    .update-panel code { display: block; user-select: text; overflow-wrap: anywhere; margin: 4px 0; }
+    .update-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+    .update-actions button { padding: 2px 6px; border-radius: var(--radius-xs); font-size: 11px; }
+    .update-panel button:focus-visible, #update-menu-btn:focus-visible {
+      outline: 2px solid var(--ghost-cyan);
+      outline-offset: 2px;
+    }
+
     .header-icon-btn.indexing { background: var(--yellow); }
     .header-icon-btn.indexing svg { animation: spin 1s linear infinite; }
 
@@ -603,7 +624,7 @@
         <div class="brand-info">
           <div class="brand-title-row">
             <span class="brand-name">Figma Rust MCP</span>
-            <span class="brand-ver" id="runtime-version">v10.3.0</span>
+            <span class="brand-ver" id="runtime-version">v10.4.0</span>
           </div>
           <span class="brand-file" id="doc-display" title="Active Document">Ready</span>
         </div>
@@ -634,6 +655,13 @@
           </svg>
         </button>
 
+        <button type="button" class="header-icon-btn" id="update-menu-btn" title="Bridge updates"
+          aria-label="Bridge updates" aria-controls="update-panel" aria-expanded="false">
+          <svg aria-hidden="true" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/>
+          </svg>
+        </button>
+
         <!-- Connection Status Pill -->
         <button type="button" class="status-pill" id="status-pill" onclick="handleStatusClick()" title="Connection status. Click for details" aria-label="Connection status: Connecting. Click for details">
           <span class="dot yellow" id="dot" aria-hidden="true"></span>
@@ -641,6 +669,19 @@
         </button>
       </div>
     </header>
+
+    <section class="update-panel" id="update-panel" aria-labelledby="update-title" hidden>
+      <strong id="update-title">Bridge updates</strong>
+      <p id="update-status" role="status" aria-live="polite" aria-atomic="true">Checking for updates…</p>
+      <code id="update-command" hidden></code>
+      <div class="update-actions">
+        <button type="button" class="btn" id="update-check-btn">Check again</button>
+        <button type="button" class="btn" id="update-review-btn" hidden>Review update</button>
+        <button type="button" class="btn" id="update-install-btn" hidden>Install &amp; restart</button>
+        <button type="button" class="btn" id="update-cancel-btn" hidden>Cancel</button>
+        <button type="button" class="btn" id="update-copy-btn" hidden>Copy command</button>
+      </div>
+    </section>
 
     <!-- ── INDEXING PROGRESS HUD ── -->
     <div class="index-progress-wrap" id="index-progress-wrap" role="status" aria-live="polite" aria-busy="false">
@@ -836,6 +877,7 @@
       uiTimeouts.clear(); uiIntervals.clear();
       if (rafId) cancelAnimationFrame(rafId);
       if (activeAbortController) activeAbortController.abort();
+      if (updateRequest) updateRequest.abort();
       if (ws) { ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null; ws.close(); }
       window.onmessage = null;
       window.__onKeySaved = null;
@@ -843,6 +885,325 @@
     var currentPort = window.__FIGMA_MCP_PORT || 41730; // set by the thin loader; 41730-41739 must match the server range
     var BRIDGE  = "http://localhost:" + currentPort;
     var TOKEN_QS = "token=" + encodeURIComponent(window.__FIGMA_MCP_TOKEN || ""); // pairing token from the thin loader
+    // MANAGED_UPDATE_UI_BEGIN
+    var updateMenu = document.getElementById("update-menu-btn");
+    var updatePanel = document.getElementById("update-panel");
+    var updateStatus = document.getElementById("update-status");
+    var updateCommand = document.getElementById("update-command");
+    var updateCheck = document.getElementById("update-check-btn");
+    var updateReview = document.getElementById("update-review-btn");
+    var updateInstall = document.getElementById("update-install-btn");
+    var updateCancel = document.getElementById("update-cancel-btn");
+    var updateCopy = document.getElementById("update-copy-btn");
+    var updateRequest = null;
+    var updateTimer = null;
+    var updateLastBridge = "";
+    var updateLastCheckAt = 0;
+    var updateInfo = null;
+    var updateConfirm = null;
+    var updateNormalMs = 30 * 60 * 1000;
+    var updatePendingMs = 3 * 60 * 1000;
+    // This window survives the existing bridge-version hot reload, but never persist a token.
+    var updatePending = window.__figmaMcpUpdatePending || null;
+
+    function sameBridgeVersion(value) {
+      return typeof value === "string" && /^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$/.test(value);
+    }
+
+    function newerInSameMajor(current, target) {
+      if (!sameBridgeVersion(current) || !sameBridgeVersion(target)) return false;
+      var a = current.split(".").map(Number), b = target.split(".").map(Number);
+      return a[0] === b[0] && (b[1] > a[1] || (b[1] === a[1] && b[2] > a[2]));
+    }
+
+    function updateMessage(value, otherwise) {
+      return typeof value === "string" && value.trim() ? value.trim().slice(0, 260) : otherwise;
+    }
+
+    function writePendingUpdate(value) {
+      updatePending = value;
+      if (value) window.__figmaMcpUpdatePending = value;
+      else delete window.__figmaMcpUpdatePending;
+    }
+
+    function manualUpdateCommand(current, latest) {
+      if (sameBridgeVersion(current) &&
+          !(sameBridgeVersion(latest) && latest.split(".")[0] !== current.split(".")[0])) {
+        return "npx -y figma-rust-mcp@" + current.split(".")[0] + " --upgrade";
+      }
+      // Explicit fallback; never download or run this from the plugin.
+      return "npx -y figma-rust-mcp@latest --upgrade";
+    }
+
+    function displayUpdate(message, options) {
+      var controls = options || {};
+      if (updateStatus.textContent !== message) updateStatus.textContent = message;
+      updateMenu.classList.toggle("needs-attention", Boolean(controls.attention));
+      updateMenu.setAttribute("aria-label", controls.attention ? "Bridge updates (attention needed)" : "Bridge updates");
+      updateReview.hidden = !controls.review;
+      updateInstall.hidden = updateCancel.hidden = !controls.confirm;
+      updateCheck.disabled = Boolean(controls.waiting || updateRequest);
+      updateCommand.hidden = updateCopy.hidden = !controls.command;
+      updateCommand.textContent = controls.command || "";
+    }
+
+    function scheduleUpdateCheck(delay) {
+      if (uiDisposed || !updateMenu) return;
+      if (updateTimer) clearTimeout(updateTimer);
+      updateTimer = setTimeout(function() {
+        updateTimer = null;
+        if (document.visibilityState === "hidden" && !updatePending) {
+          scheduleUpdateCheck(updateNormalMs);
+          return;
+        }
+        checkBridgeUpdate(false);
+      }, delay);
+    }
+
+    function updateApi(bridge, route, method, payload, controller) {
+      var auth = TOKEN_QS.slice("token=".length);
+      // Only the bridge origin chosen by the loopback connection code may
+      // receive pairing credentials, even across a hot reload.
+      if (!auth) return Promise.resolve({ status: 401, ok: false, data: {} });
+      var port = /^http:\/\/localhost:([1-9][0-9]{0,4})$/.exec(bridge);
+      if (!port || Number(port[1]) > 65535) return Promise.resolve({ status: 400, ok: false, data: {} });
+      var options = { method: method, signal: controller.signal, redirect: "error",
+        cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer" };
+      if (payload) {
+        options.headers = { "Content-Type": "application/json" };
+        options.body = JSON.stringify(payload);
+      }
+      return fetch(bridge + "/plugin/update/" + route + "?" + TOKEN_QS, options).then(async function(response) {
+        var data = {};
+        try { data = await response.json(); } catch (err) {}
+        return { status: response.status, ok: response.ok, data: data && typeof data === "object" ? data : {} };
+      });
+    }
+
+    function displayUpdateFailure(data, bridge) {
+      updateInfo = null;
+      var target = sameBridgeVersion(data.target) ? data.target : data.latest;
+      if (data.available === true && !data.requiresManual && newerInSameMajor(data.current, target)) {
+        updateInfo = { bridge: bridge, current: data.current, version: target };
+      }
+      displayUpdate(updateMessage(data.message, data.state === "rolled_back"
+        ? "Update failed. The previous bridge was restored." : "The bridge could not apply the update."),
+        { attention: true, review: Boolean(updateInfo) });
+    }
+
+    function displayUpdateResponse(response, bridge, automatic) {
+      var data = response.data;
+      var current = sameBridgeVersion(data.current) ? data.current : window.__FIGMA_RUST_MCP_VER;
+      var latest = sameBridgeVersion(data.latest) ? data.latest : null;
+      var target = sameBridgeVersion(data.target) ? data.target : latest;
+      if (updatePending) {
+        // Only the original bridge can acknowledge this install. An auto-probed
+        // server on another port must not turn an interrupted install into success.
+        if (updatePending.bridge !== bridge) return;
+        if (response.ok && data.current === updatePending.version && data.state === "updated") {
+          writePendingUpdate(null);
+          displayUpdate("Bridge updated to v" + current + ".");
+          return;
+        }
+        if (response.ok && (data.state === "failed" || data.state === "rolled_back") &&
+            (!target || target === updatePending.version)) {
+          writePendingUpdate(null);
+          displayUpdateFailure(data, bridge);
+          return;
+        }
+        if (!updatePending.accepted && Date.now() > updatePending.sentAt + 12000 &&
+            response.ok && data.state !== "applying") {
+          writePendingUpdate(null);
+          displayUpdate("The bridge did not confirm the update. Check its status before trying again.", { attention: true });
+          return;
+        }
+        if (response.ok && data.state === "applying") updatePending.accepted = true;
+        displayUpdate(response.ok && (data.state === "applying" || updatePending.accepted)
+          ? updateMessage(data.message, "Installing v" + updatePending.version + "… the bridge may briefly disconnect.")
+          : "Waiting for the bridge to confirm the update…", { attention: true, waiting: true });
+        return;
+      }
+      updateInfo = null;
+      if (response.status === 404 || (response.ok && (data.requiresManual || data.state === "manual"))) {
+        var newMajor = sameBridgeVersion(current) && latest && latest.split(".")[0] !== current.split(".")[0];
+        displayUpdate(response.status === 404
+          ? "This bridge version does not support updates from Figma. Update it in your terminal, then reconnect."
+          : updateMessage(data.message, newMajor
+            ? "A new major release is available. Review compatibility before upgrading in your terminal."
+            : "This installation is updated from your terminal."),
+          { attention: Boolean(latest && (newMajor || newerInSameMajor(current, latest))),
+            command: manualUpdateCommand(current, latest) });
+      } else if (response.status === 401 || response.status === 403) {
+        displayUpdate("Pair this plugin with the bridge before checking for updates.", {
+          command: "npx -y figma-rust-mcp@latest --setup-plugin"
+        });
+      } else if (!response.ok) {
+        displayUpdate(updateMessage(data.message, "Could not check for updates. Try again later."), { attention: !automatic });
+      } else if (data.state === "applying" && sameBridgeVersion(target) && newerInSameMajor(current, target)) {
+        writePendingUpdate({ bridge: bridge, version: target, accepted: true, sentAt: Date.now(), expires: Date.now() + updatePendingMs });
+        displayUpdate(updateMessage(data.message, "Installing v" + target + "… the bridge may briefly disconnect."), { attention: true, waiting: true });
+      } else if (data.state === "available" && data.available === true && newerInSameMajor(current, latest)) {
+        updateInfo = { bridge: bridge, current: current, version: latest };
+        displayUpdate("v" + latest + " is available." + (current ? " Installed: v" + current + "." : ""),
+          { attention: true, review: true });
+      } else if (data.state === "updated" && sameBridgeVersion(current)) {
+        displayUpdate("Bridge updated to v" + current + ".");
+      } else if (data.state === "failed" || data.state === "rolled_back") {
+        displayUpdateFailure(data, bridge);
+      } else {
+        displayUpdate(updateMessage(data.message, latest && latest === current
+          ? "Bridge is up to date (v" + current + ")."
+          : "No newer release was confirmed."));
+      }
+    }
+
+    async function checkBridgeUpdate(manual) {
+      if (uiDisposed || !updateMenu || updateRequest || updateConfirm) return;
+      if (updatePending && Date.now() >= updatePending.expires) {
+        writePendingUpdate(null);
+        displayUpdate("The bridge did not confirm the install. Check its connection before trying again.", { attention: true });
+        scheduleUpdateCheck(updateNormalMs);
+        return;
+      }
+      if (updateTimer) clearTimeout(updateTimer);
+      updateTimer = null;
+      var bridge = updatePending ? updatePending.bridge : BRIDGE;
+      updateLastBridge = bridge;
+      var controller = new AbortController();
+      updateRequest = controller;
+      var deadline = setTimeout(function() { controller.abort(); }, 12000);
+      if (!updatePending) updateInfo = null;
+      if (manual && !updatePending) displayUpdate("Checking for updates…", { waiting: true });
+      try {
+        var result = await updateApi(bridge, "status", "GET", null, controller);
+        if (uiDisposed || (!updatePending && bridge !== BRIDGE)) return;
+        displayUpdateResponse(result, bridge, !manual);
+      } catch (err) {
+        if (!uiDisposed) displayUpdate(updatePending
+          ? "Waiting for the bridge to reconnect and confirm the update…"
+          : "Could not reach the bridge to check for updates.", { waiting: Boolean(updatePending) });
+      } finally {
+        clearTimeout(deadline);
+        if (updateRequest === controller) updateRequest = null;
+        if (!uiDisposed) {
+          updateLastCheckAt = Date.now();
+          updateCheck.disabled = Boolean(updatePending);
+          scheduleUpdateCheck(updatePending ? 2500 : bridge !== BRIDGE ? 0 : updateNormalMs);
+        }
+      }
+    }
+
+    function onUpdateBridgeConnected() {
+      if (updateLastBridge !== (updatePending ? updatePending.bridge : BRIDGE) ||
+          Date.now() - updateLastCheckAt >= (updatePending ? 2500 : updateNormalMs)) {
+        checkBridgeUpdate(false);
+      }
+    }
+
+    async function installBridgeUpdate() {
+      if (uiDisposed || updateRequest || updatePending || !updateConfirm) return;
+      var offer = updateConfirm;
+      updateConfirm = null;
+      if (offer.bridge !== BRIDGE || !newerInSameMajor(offer.current, offer.version)) {
+        checkBridgeUpdate(true);
+        return;
+      }
+      var controller = new AbortController();
+      updateRequest = controller;
+      var deadline = setTimeout(function() { controller.abort(); }, 12000);
+      writePendingUpdate({ bridge: offer.bridge, version: offer.version, accepted: false,
+        sentAt: Date.now(), expires: Date.now() + updatePendingMs });
+      displayUpdate("Requesting v" + offer.version + "…", { waiting: true, attention: true });
+      if (!updatePanel.hidden) updateMenu.focus();
+      try {
+        var response = await updateApi(offer.bridge, "apply", "POST", { version: offer.version }, controller);
+        if (uiDisposed) return;
+        var alreadyInstalling = response.status === 409 && response.data.state === "applying"
+          && newerInSameMajor(offer.current, response.data.target);
+        if ((response.ok && response.data.accepted === true) || alreadyInstalling) {
+          if (alreadyInstalling) updatePending.version = response.data.target;
+          updatePending.accepted = true;
+          displayUpdate("Installing v" + updatePending.version + "… the bridge may briefly disconnect.", { attention: true, waiting: true });
+        } else {
+          writePendingUpdate(null);
+          displayUpdate(updateMessage(response.data.message, response.status === 409
+            ? "The bridge is busy. Finish active work, then check for updates again."
+            : "The bridge declined the update. Check for updates before retrying."), { attention: true,
+              command: response.data.requiresManual ? manualUpdateCommand(offer.current, offer.version) : null });
+        }
+      } catch (err) {
+        if (!uiDisposed) displayUpdate("No install response yet. Checking the bridge before allowing another request…",
+          { attention: true, waiting: true });
+      } finally {
+        clearTimeout(deadline);
+        if (updateRequest === controller) updateRequest = null;
+        if (!uiDisposed) {
+          updateCheck.disabled = Boolean(updatePending);
+          scheduleUpdateCheck(updatePending ? 2500 : updateNormalMs);
+        }
+      }
+    }
+
+    function closeUpdatePanel() {
+      updatePanel.hidden = true;
+      updateMenu.setAttribute("aria-expanded", "false");
+      if (updateConfirm) {
+        updateConfirm = null;
+        scheduleUpdateCheck(0);
+      }
+      updateMenu.focus();
+    }
+
+    if (updateMenu) {
+      if (updatePending) {
+        updatePanel.hidden = false;
+        updateMenu.setAttribute("aria-expanded", "true");
+        displayUpdate("Waiting for the bridge to confirm the update…", { attention: true, waiting: true });
+      }
+      var updateEventOptions = { signal: uiEvents.signal };
+      updateMenu.addEventListener("click", function() {
+        if (!updatePanel.hidden) return closeUpdatePanel();
+        updatePanel.hidden = false;
+        updateMenu.setAttribute("aria-expanded", "true");
+        if (!updateRequest && !updatePending &&
+            (updateLastBridge !== BRIDGE || Date.now() - updateLastCheckAt > 60000 || !updateStatus.textContent)) {
+          checkBridgeUpdate(true);
+        }
+      }, updateEventOptions);
+      updatePanel.addEventListener("keydown", function(event) {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          closeUpdatePanel();
+        }
+      }, updateEventOptions);
+      updateCheck.addEventListener("click", function() { checkBridgeUpdate(true); }, updateEventOptions);
+      updateReview.addEventListener("click", function() {
+        if (!updateInfo || updateRequest || updatePending || updateInfo.bridge !== BRIDGE) return;
+        updateConfirm = updateInfo;
+        displayUpdate("Install v" + updateConfirm.version + "? The local bridge will briefly disconnect while it restarts.",
+          { attention: true, confirm: true, waiting: true });
+        updateInstall.focus();
+      }, updateEventOptions);
+      updateInstall.addEventListener("click", installBridgeUpdate, updateEventOptions);
+      updateCancel.addEventListener("click", function() {
+        var cancelled = updateConfirm;
+        updateConfirm = null;
+        if (cancelled) displayUpdate("v" + cancelled.version + " is available.", { attention: true, review: true });
+        updateReview.focus();
+        scheduleUpdateCheck(updateNormalMs);
+      }, updateEventOptions);
+      updateCopy.addEventListener("click", async function() {
+        try {
+          if (!navigator.clipboard || !updateCommand.textContent) throw new Error();
+          await navigator.clipboard.writeText(updateCommand.textContent);
+          if (!uiDisposed) showToast("Update command copied");
+        } catch (err) {
+          if (!uiDisposed) showToast("Select and copy the command shown above", "!");
+        }
+      }, updateEventOptions);
+    }
+    // MANAGED_UPDATE_UI_END
     var POLL_MS = 300;
     var POLL_MAX_MS = 3000;
     var LONG_POLL_TIMEOUT = 12000;
@@ -1589,6 +1950,7 @@
         if (retryTimer) clearTimeout(retryTimer);
         lastSuccessfulPollAt = Date.now();
         setStatus("green", "Live");
+        onUpdateBridgeConnected();
         log("Connected to Figma Rust MCP · port " + currentPort, "ok");
 
         if (pingTimer) clearInterval(pingTimer);
@@ -1745,6 +2107,7 @@
             var reqs = body.requests || [];
             receivedThisRound = reqs.length;
             setStatus("green", reqs.length ? reqs.length + " cmd" : "Live");
+            onUpdateBridgeConnected();
 
             consecutiveErrors = 0;
             everConnected = true;

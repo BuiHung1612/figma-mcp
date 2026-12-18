@@ -182,14 +182,19 @@ pub async fn execute_code(
     session_id: Option<String>,
 ) -> ExecResult {
     let logs = Arc::new(Mutex::new(Logs::default()));
+    // The test binary cannot act as a worker. Exclude the in-process path
+    // from production altogether; a failed spawn must not execute a script.
+    #[cfg(test)]
+    let run = run_in_process(code.to_string(), bridge, session_id, logs.clone());
+    #[cfg(not(test))]
     let run = async {
-        // Unit tests run in-process: the test binary cannot act as the worker.
-        if !cfg!(test) {
-            if let Some(child) = spawn_worker() {
-                return run_in_worker(child, code, &bridge, session_id.as_deref(), &logs).await;
+        match spawn_worker() {
+            Ok(child) => run_in_worker(child, code, &bridge, session_id.as_deref(), &logs).await,
+            Err(error) => {
+                tracing::warn!(%error, "Could not start isolated Figma script worker");
+                (false, None, Some("Could not start the isolated script worker; no script ran. Check the bridge service and try again.".into()))
             }
         }
-        run_in_process(code.to_string(), bridge.clone(), session_id.clone(), logs.clone()).await
     };
     // Dropping a timed-out worker kills it (kill_on_drop), so a runaway script stops using CPU.
     let (success, result, error) = tokio::time::timeout(SCRIPT_DEADLINE, run).await
@@ -203,8 +208,9 @@ pub async fn execute_code(
 
 /// Scripts run in a child process so one that exhausts memory, overflows the stack or
 /// outlives the deadline takes down only itself, never the daemon.
-fn spawn_worker() -> Option<tokio::process::Child> {
-    let exe = std::env::current_exe().ok()?;
+#[cfg(not(test))]
+fn spawn_worker() -> std::io::Result<tokio::process::Child> {
+    let exe = std::env::current_exe()?;
     let mut command = tokio::process::Command::new(exe);
     command.arg("--script-worker")
         .stdin(std::process::Stdio::piped())
@@ -213,9 +219,10 @@ fn spawn_worker() -> Option<tokio::process::Child> {
         .kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: the daemon has no console to share
-    command.spawn().ok()
+    command.spawn()
 }
 
+#[cfg(not(test))]
 async fn run_in_worker(mut child: tokio::process::Child, code: &str, bridge: &BridgeHandle, sid: Option<&str>, logs: &Mutex<Logs>) -> ScriptOutcome {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     let (Some(mut stdin), Some(stdout), Some(mut stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
@@ -252,6 +259,7 @@ async fn run_in_worker(mut child: tokio::process::Child, code: &str, bridge: &Br
     (false, None, Some(reason))
 }
 
+#[cfg(test)]
 async fn run_in_process(code: String, bridge: BridgeHandle, sid: Option<String>, logs: Arc<Mutex<Logs>>) -> ScriptOutcome {
     type Request = (HostCall, std::sync::mpsc::Sender<Result<Value, String>>);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Request>();
@@ -322,7 +330,7 @@ fn register(context: &mut Context, name: &'static str, function: NativeFunction)
     context.register_global_property(js_string!(name), object, Attribute::all()).expect("fresh context has no host globals");
 }
 
-/// Runs a script synchronously against `host`; used by the worker and the in-process fallback.
+/// Runs a script synchronously against `host`; used by the worker and the in-process unit tests.
 fn run_script(code: &str, host: Host) -> ScriptOutcome {
     HOST.with(|cell| *cell.borrow_mut() = Some(host));
     let outcome = eval_script(code);
@@ -397,7 +405,28 @@ const OPS = {
 const api = { notify: (msg) => Promise.resolve(msg) };
 for (const [name, op] of Object.entries(OPS)) api[name] = async (params = {}) => __callHost(op, params);
 
-api.batch = async (operations) => __callHost("batch", { operations });
+const __batchFailures = new WeakMap();
+function __batchOutcomeFor(error) { return __batchFailures.get(error); }
+function __recordBatchFailure(error, outcome) {
+    __batchFailures.set(error, outcome);
+    error.batchOutcome = outcome;
+}
+api.batch = async (operations) => {
+    try {
+        return __callHost("batch", { operations });
+    } catch (e) {
+        const message = String(e.message || e);
+        const marker = "\nBatch outcome: ";
+        const at = message.lastIndexOf(marker);
+        if (at < 0) throw e;
+        let outcome;
+        try { outcome = JSON.parse(message.slice(at + marker.length)); } catch (_) { throw e; }
+        if (!outcome || outcome.status !== "partial_or_unknown") throw e;
+        const error = new Error(message.slice(0, at));
+        __recordBatchFailure(error, outcome);
+        throw error;
+    }
+};
 api.getNodeById = async (id) => (__callHost("query", { id })[0] || null);
 api.getChildren = async (parentId) => __callHost("query", { parentId });
 api.getPageNodes = async () => {
@@ -486,7 +515,7 @@ const figma = new Proxy(api, {
     // not finally: Boa rejects an async function whose try returns through a
     // finally with the return value.
     let wrapped_code = format!(
-        "(async () => {{ let __ok = true, __out; try {{ __out = await (async () => {{\n{}\n}})(); }} catch (e) {{ __ok = false; __out = e; try {{ const r = JSON.parse(__host_op(\"rollback\", \"{{}}\")); if (r && r.removed) __out = new Error(String(e && e.message || e) + \" — removed the \" + r.removed + \" node(s) this call created; edits to existing nodes were kept\"); }} catch (_) {{}} }} try {{ __host_op(\"commit_undo\", \"{{}}\"); }} catch (e) {{}} if (!__ok) throw __out; return __out; }})()",
+        "(async () => {{ let __ok = true, __out; try {{ __out = await (async () => {{\n{}\n}})(); }} catch (e) {{ __ok = false; __out = e; try {{ const r = JSON.parse(__host_op(\"rollback\", \"{{}}\")); if (r && r.removed) {{ __out = new Error(String(e && e.message || e) + \" — removed the \" + r.removed + \" node(s) this call created; edits to existing nodes were kept\"); const outcome = __batchOutcomeFor(e); if (outcome) __recordBatchFailure(__out, outcome); }} }} catch (_) {{}} }} try {{ __host_op(\"commit_undo\", \"{{}}\"); }} catch (e) {{}} if (!__ok) throw __out; return __out; }})()",
         code
     );
     let eval_res = context.eval(Source::from_bytes(&wrapped_code)).and_then(|value| {
@@ -526,13 +555,52 @@ const figma = new Proxy(api, {
             if err_msg.contains("ReferenceError") {
                 err_msg.push_str("\nNote: Each figma_write call runs in an isolated sandbox — variables from previous calls are not available. Re-query node IDs with figma.get_page_nodes() or figma.query() at the start of each call.");
             }
-            (false, None, Some(err_msg))
+            let batch_outcome = e.as_opaque()
+                .and_then(|error| {
+                    let lookup = context.global_object().get(js_string!("__batchOutcomeFor"), &mut context).ok()?;
+                    lookup.as_callable()?.call(&JsValue::undefined(), std::slice::from_ref(error), &mut context).ok()
+                })
+                .and_then(|value| js_to_json(&value, &mut context).ok().flatten())
+                .filter(|value| value["status"] == "partial_or_unknown")
+                .map(|value| json!({"batchOutcome": value}));
+            (false, batch_outcome, Some(err_msg))
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn batch_failure_reports_context_without_reclassifying_other_errors() {
+        use super::{run_script, HostCall};
+        let report = serde_json::json!({
+            "status": "partial_or_unknown",
+            "completed": [{"index": 0, "operation": "modify", "reportedIds": ["1:2"]}],
+            "failed": {"index": 1, "operation": "delete", "candidateIds": ["1:3"]},
+            "removedCreatedCount": 0,
+            "skippedCount": 1,
+        });
+        let detail = format!("batch op 1 failed. Inspect the canvas before retrying.\nBatch outcome: {report}");
+        let (ok, result, message) = run_script("await figma.batch([]);", Box::new(move |call| match call {
+            HostCall::Op { operation, .. } if operation == "batch" => Err(detail.clone()),
+            HostCall::Op { operation, .. } if operation == "rollback" => Ok(serde_json::json!({"removed": 1})),
+            _ => Ok(serde_json::Value::Null),
+        }));
+        assert!(!ok);
+        assert_eq!(result, Some(serde_json::json!({"batchOutcome": report})));
+        let message = message.unwrap_or_default();
+        assert!(message.contains("Inspect the canvas") && message.contains("removed the 1 node"), "{message}");
+        assert!(!message.contains("Batch outcome:"), "{message}");
+
+        let (ok, result, message) = run_script(
+            r#"const error = new Error("ordinary"); error.batchOutcome = {status: "partial_or_unknown"}; throw error;"#,
+            Box::new(|_| Ok(serde_json::Value::Null)),
+        );
+        assert!(!ok);
+        assert!(result.is_none());
+        assert!(message.unwrap_or_default().contains("ordinary"));
+    }
+
     #[tokio::test]
     async fn unserializable_result_is_explained_not_null() {
         let bridge = crate::bridge::BridgeHandle::Direct(crate::bridge::BridgeState::new(0));

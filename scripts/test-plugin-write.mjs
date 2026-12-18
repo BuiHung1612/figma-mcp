@@ -119,7 +119,7 @@ test('modify applies text sizing, alignment and decoration', async () => {
   assert.deepEqual([text.textAutoResize, text.textAlignHorizontal, text.textDecoration], ['HEIGHT', 'LEFT', 'UNDERLINE']);
 });
 
-test('batch is all-or-nothing and returns results in order', async () => {
+test('batch stops, removes new nodes on failure and returns results in order on success', async () => {
   const r = runtime(node('PAGE'));
   const ok = await r.handlers.batch({ operations: [{ operation: 'create', params: { type: 'FRAME', key: 'a' } }] });
   assert.equal(ok[0].key, 'a');
@@ -128,6 +128,58 @@ test('batch is all-or-nothing and returns results in order', async () => {
     { operation: 'create', params: { type: 'FRAME', bogus: 1 } },
   ] }), /batch op 1 \(create\) failed: .*bogus.*removed the 1 node/);
   assert.equal(r.page.children.length, 1);
+});
+
+test('failed batch identifies retained edits and deletions, rollback and skipped steps', async () => {
+  const kept = node('FRAME');
+  const gone = node('RECTANGLE');
+  const notRun = node('RECTANGLE');
+  const r = runtime(node('PAGE', { children: [kept, gone, notRun] }));
+  await assert.rejects(r.handlers.batch({ operations: [
+    { operation: 'modify', params: { id: kept.id, opacity: 0.5 } },
+    { operation: 'delete', params: { id: gone.id } },
+    { operation: 'create', params: { type: 'FRAME', key: 'should-roll-back' } },
+    { operation: 'modify', params: { id: kept.id, bogus: true } },
+    { operation: 'delete', params: { id: notRun.id } },
+  ] }), error => {
+    assert.match(error.message, /don't rerun the whole batch/);
+    const report = JSON.parse(JSON.stringify(error.batchOutcome));
+    assert.equal(report.status, 'partial_or_unknown');
+    assert.deepEqual(report.completed.slice(0, 2), [
+      { index: 0, operation: 'modify', reportedIds: [kept.id] },
+      { index: 1, operation: 'delete', reportedIds: [gone.id] },
+    ]);
+    assert.equal(report.completed[2].index, 2);
+    assert.equal(report.completed[2].reportedIds.length, 1);
+    assert.deepEqual(report.failed, { index: 3, operation: 'modify', candidateIds: [kept.id] });
+    assert.equal(report.removedCreatedCount, 1);
+    assert.equal(report.skippedCount, 1);
+    return true;
+  });
+  assert.equal(kept.opacity, 0.5);
+  assert.equal(gone.removed, true);
+  assert.equal(notRun.removed, false);
+  assert.equal(await r.handlers.find_by_key({ key: 'should-roll-back' }), null);
+});
+
+test('nested batch failure reports a bounded summary and never continues the outer batch', async () => {
+  const box = node('FRAME');
+  const r = runtime(node('PAGE', { children: [box] }));
+  await assert.rejects(r.handlers.batch({ operations: [
+    { operation: 'batch', params: { operations: [
+      { operation: 'modify', params: { id: box.id, opacity: 0.5 } },
+      { operation: 'modify', params: { id: box.id, bogus: true } },
+    ] } },
+    { operation: 'delete', params: { id: box.id } },
+  ] }), error => {
+    const report = JSON.parse(JSON.stringify(error.batchOutcome));
+    assert.equal(report.skippedCount, 1);
+    assert.deepEqual(report.failed.nested, { failedIndex: 1, failedOperation: 'modify',
+      reportedIds: [box.id], removedCreatedCount: 0, skippedCount: 0 });
+    return true;
+  });
+  assert.equal(box.opacity, 0.5);
+  assert.equal(box.removed, false);
 });
 
 test('rollback removes what a failed call created; commit_undo starts a new step', async () => {

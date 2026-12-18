@@ -17,12 +17,10 @@ handlers.get_node_detail = async function(params) {
     return { nodes: results, count: results.length };
   }
 
-  // Accept id, nodeId, node_id, targetId, target_id, name, nodeName, node_name — try ID first then name fallback
+  // An explicit ID wins even if the layer disappeared; never substitute by name.
   var id = params ? (params.id || params.nodeId || params.node_id || params.targetId || params.target_id) : null;
   var nodeName = params ? (params.name || params.nodeName || params.node_name) : null;
-  var node = null;
-  if (id) node = await findNodeByIdAsync(id);
-  if (!node && nodeName) node = findNodeByName(nodeName);
+  var node = await resolveNode(params);
   if (!node) {
     var errMsg = typeof getNodeNotFoundContext === "function"
       ? getNodeNotFoundContext(id, nodeName)
@@ -487,18 +485,17 @@ handlers.get_css = async function(params) {
 handlers.get_design_context = async function(params) {
   var id = params ? (params.id || params.nodeId || params.node_id || params.targetId || params.target_id) : null;
   var nodeName = params ? (params.name || params.nodeName || params.node_name) : null;
-  var node = null;
-  if (id) node = await findNodeByIdAsync(id);
-  if (!node && nodeName) node = findNodeByName(nodeName);
-  if (!node) {
-    // Fall back to current selection
+  var node = await resolveNode(params);
+  if (!id && !nodeName) {
+    // Selection is the implicit target only when no explicit target was supplied.
     var sel = figma.currentPage.selection;
     node = sel && sel.length > 0 ? sel[0] : null;
   }
   if (!node) {
     var errMsg = (id || nodeName) && typeof getNodeNotFoundContext === "function"
       ? getNodeNotFoundContext(id, nodeName)
-      : "No node specified and nothing selected. Pass nodeId or select a node in Figma.";
+      : id || nodeName ? "Node not found: " + (id || nodeName)
+        : "No node specified and nothing selected. Pass nodeId or select a node in Figma.";
     throw new Error(errMsg);
   }
 
@@ -824,7 +821,7 @@ handlers.get_component_map = async function(params) {
   var nodeName = params ? (params.name || params.nodeName) : null;
   var node = null;
   if (id) node = await findNodeByIdAsync(id);
-  if (!node && nodeName) node = findNodeByName(nodeName);
+  if (!node && nodeName) node = await findNodeByName(nodeName);
   if (!node) {
     var sel = figma.currentPage.selection;
     node = sel && sel.length > 0 ? sel[0] : figma.currentPage;
@@ -1079,7 +1076,7 @@ handlers.get_viewport = async function() {
 handlers.set_viewport = async function(params) {
   if (params.nodeId || params.nodeName) {
     // Zoom to fit a specific node
-    var node = params.nodeId ? (await findNodeByIdAsync(params.nodeId)) : findNodeByName(params.nodeName);
+    var node = params.nodeId ? (await findNodeByIdAsync(params.nodeId)) : await findNodeByName(params.nodeName);
     if (!node) throw new Error("Node not found for viewport navigation");
     figma.viewport.scrollAndZoomIntoView([node]);
     return { scrolledTo: node.id, name: node.name };

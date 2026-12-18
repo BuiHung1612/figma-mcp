@@ -34,8 +34,8 @@ jobs:
       - name: Check Figma plugin bundle is up to date
         run: node scripts/build-plugin.js --check
 
-      - name: Test plugin token extraction and version
-        run: node --test scripts/test-plugin-tokens.mjs scripts/test-plugin-write.mjs
+      - name: Test plugin tokens, writes, indexing and queue
+        run: npm run test:plugin
 
       - name: Rust regression tests
         run: cargo test
@@ -45,6 +45,11 @@ jobs:
 
       - name: Build Release Binary
         run: cargo build --release
+
+      - name: Check offline HTML fidelity
+        run: npm run test:fidelity
+        env:
+          FIGMA_TEST_BINARY: target/release/figma-rust-mcp
 
       - name: Test bridge sessions and index sync
         run: node --test scripts/test-bridge-sessions.mjs

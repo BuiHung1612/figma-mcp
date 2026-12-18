@@ -24,10 +24,12 @@ jobs:
           node-version: '22'
       - run: npm ci
       - run: node scripts/build-plugin.js --check
-      - run: node --test scripts/test-plugin-tokens.mjs scripts/test-plugin-write.mjs
+      - run: npm run test:plugin
       - run: cargo test
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo build
+      - name: Check offline HTML fidelity
+        run: npm run test:fidelity
       - run: node --test scripts/test-bridge-sessions.mjs
 
   build-release:
@@ -93,8 +95,8 @@ jobs:
       - name: Build and validate plugin bundle
         run: node scripts/build-plugin.js
 
-      - name: Test plugin token extraction
-        run: node --test scripts/test-plugin-tokens.mjs scripts/test-plugin-write.mjs
+      - name: Test plugin tokens, writes, indexing and queue
+        run: npm run test:plugin
 
       - name: Build target binary
         run: cargo build --release --target ${{ matrix.target }}
@@ -115,6 +117,7 @@ jobs:
           path: ${{ matrix.asset_name }}
 
   publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
     name: Create GitHub Release
     needs: [validate, build-release]
     runs-on: ubuntu-latest
@@ -143,9 +146,14 @@ jobs:
 
       - name: Generate Checksums
         run: |
-          cd release-assets
-          sha256sum * > ../SHA256SUMS.txt
-          cd ..
+          cp plugin.zip release-assets/plugin.zip
+          (cd release-assets && sha256sum * > ../SHA256SUMS.txt)
+
+      - name: Read release notes
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v heading="## [$version]" 'index($0, heading)==1 { section=1; next } /^## / { section=0 } section' CHANGELOG.md > release-notes.md
+          grep -q '[^[:space:]]' release-notes.md
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -153,7 +161,7 @@ jobs:
           files: |
             release-assets/*
             SHA256SUMS.txt
-            plugin.zip
+          body_path: release-notes.md
           generate_release_notes: true
           draft: false
           prerelease: false
@@ -163,5 +171,8 @@ jobs:
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > ~/.npmrc
-          npm publish --access public || echo "npm publish skipped or already published"
+          export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/figma-release.npmrc"
+          umask 077
+          trap 'rm -f "$NPM_CONFIG_USERCONFIG"' EXIT
+          printf '%s\n' "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > "$NPM_CONFIG_USERCONFIG"
+          npm publish --access public

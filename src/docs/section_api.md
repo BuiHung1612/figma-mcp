@@ -251,9 +251,10 @@ const results = await figma.batch([
   { operation: "delete", params: { id: "1:99" } },
   { operation: "delete", params: { ids: ["2:1", "2:2"] } },
 ]);
-// → [result of op 0, result of op 1, ...]. All or nothing: the first failure throws
-//   ("batch op 3 (delete) failed: …") after removing the nodes the batch created.
+// → [result of op 0, result of op 1, ...] on success.
 ```
+
+A failing batch stops at the first error and attempts to remove the nodes it created. Earlier edits and deletions of existing nodes, and changes made by the failing operation, may remain. The thrown error includes `batchOutcome` with completed operation indexes and their reported IDs, the failed index and candidate IDs, the number of new nodes removed and the number of skipped operations. Inspect the canvas before retrying; do not rerun the full batch. If the write is the latest Figma undo step, the user can inspect and choose whether to undo it.
 
 ---
 

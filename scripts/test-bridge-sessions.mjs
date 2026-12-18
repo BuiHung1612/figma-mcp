@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import vm from 'node:vm';
 
 // Spawned servers persist tool usage under HOME; keep the user's real file untouched.
-process.env.HOME = process.env.USERPROFILE = mkdtempSync(join(tmpdir(), 'figma-mcp-test-'));
+process.env.HOME = process.env.USERPROFILE = mkdtempSync(join(tmpdir(), 'figma-rust-mcp-test-'));
 
 // The server writes the pairing token under HOME on start; the installed plugin loader carries it.
 const pluginToken = () => readFileSync(join(process.env.HOME, '.figma-rust-mcp', 'plugin-token'), 'utf8').trim();
@@ -71,12 +71,15 @@ test('multiple tabs, reconnect ownership and independent frame tasks across MCP 
         const child = { id: `child-${suffix}`, type: 'TEXT', parent: root }; root.children.push(child);
         nodes.set(root.id, root); nodes.set(child.id, child);
       }
-      state.runtime = vm.createContext({ handlers: {}, findNodeByIdAsync: async id => nodes.get(id), yieldToUI: async () => {} });
+      state.runtime = vm.createContext({ handlers: {}, journalFor: () => [], rollbackJournal: () => 0, figma: { commitUndo() {} },
+        findNodeByIdAsync: async id => nodes.get(id), yieldToUI: async () => {} });
       vm.runInContext(readFileSync('plugin-src/task-scope.js', 'utf8'), state.runtime);
+      vm.runInContext(readFileSync('plugin-src/handlers-write-ops.js', 'utf8'), state.runtime);
       state.runtime.handlers.get_design = async params => ({ id: params.id, type: 'FRAME', name: params.id, tab: sid });
       state.runtime.handlers.read_nodes = async params => ({ schemaVersion: 4, pageId: 'page', revision: 0, scope: { id: params.id }, nodes: [{ id: params.id, type: 'FRAME', name: params.id, tab: sid }], nextCursor: null, complete: true });
       state.runtime.handlers.status = async () => ({ tab: sid });
       state.runtime.handlers.modify = async params => {
+        if (params.note === 'invalid') throw new Error('synthetic validation error');
         actions.push(params.note);
         if (params.note === 'paused') { paused.resolve(); await resume.promise; }
         return { id: params.id, note: params.note };
@@ -101,7 +104,10 @@ test('multiple tabs, reconnect ownership and independent frame tasks across MCP 
           const checked = await state.runtime.validateTaskOperation(message.operation, message.params);
           const data = await state.runtime.handlers[checked.operation](checked.params);
           latest.get(sid).socket.send(JSON.stringify({ id: message.id, sessionId: sid, success: true, data }));
-        } catch (error) { latest.get(sid).socket.send(JSON.stringify({ id: message.id, sessionId: sid, success: false, error: error.message })); }
+        } catch (error) {
+          const body = error.message + (error.batchOutcome ? '\nBatch outcome: ' + JSON.stringify(error.batchOutcome) : '');
+          latest.get(sid).socket.send(JSON.stringify({ id: message.id, sessionId: sid, success: false, error: body }));
+        }
       });
     });
     await new Promise((resolve, reject) => { socket.addEventListener('open', resolve, { once: true }); socket.addEventListener('error', reject, { once: true }); });
@@ -148,6 +154,23 @@ test('multiple tabs, reconnect ownership and independent frame tasks across MCP 
   const rejected = await first('figma_write', { taskId: taskA.taskId,
     code: 'await figma.modify({id:"child-a",note:"before-error"}); throw new Error("after-await");' });
   assert.equal(rejected.isError, true); assert.match(rejected.content[0].text, /after-await/);
+  assert.equal(rejected.content.length, 1, 'ordinary script errors do not carry a batch outcome');
+  const batch = await first('figma_write', { taskId: taskA.taskId, code: `
+    await figma.batch([
+      {operation: "modify", params: {id: "child-a", note: "before-batch-error"}},
+      {operation: "modify", params: {id: "child-a", note: "invalid"}},
+      {operation: "modify", params: {id: "child-a", note: "never-ran"}},
+    ]);
+  ` });
+  assert.equal(batch.isError, true);
+  assert.match(batch.content[0].text, /Inspect the canvas before retrying/);
+  assert.deepEqual(JSON.parse(batch.content[1].text), { batchOutcome: {
+    status: 'partial_or_unknown', completed: [{ index: 0, operation: 'modify', reportedIds: ['child-a'] }],
+    failed: { index: 1, operation: 'modify', candidateIds: ['child-a'] },
+    removedCreatedCount: 0, skippedCount: 1,
+  } });
+  assert.ok(actions.includes('before-batch-error'));
+  assert.ok(!actions.includes('never-ran'));
   const outside = await first('figma_write', { taskId: taskA.taskId, code: 'await figma.modify({id:"child-b",note:"escape"});' });
   assert.equal(outside.isError, true); assert.ok(!actions.includes('escape'));
   const rawWrite = await fetch(`${base}/exec?sessionId=tab-b`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operation: 'modify', params: { id: 'child-a' } }) });
@@ -208,6 +231,7 @@ test('index sync travels from plugin through UI to bridge and returns a matching
     uiDisposed: false, wsConnected: false, everConnected: false, retryTimer: null, polling: false, consecutiveErrors: 0,
     currentPort: port, window: {}, READ_OPS: [], setInterval: () => 1, clearInterval() {},
     sendRuntimeCapabilities() {}, setStatus() {}, updateRuntimeVersion() {}, startLongPoll() {},
+    onUpdateBridgeConnected() {}, // the updater is tested separately; this fixture extracts only connectWs
     dispatchToMain() {}, showSetupGuide() {}, parent: { postMessage: () => runtime.handlers.index_scan({ deferComponents: true }) } });
   vm.runInContext(html.slice(html.indexOf('    function connectWs()'), html.indexOf('    async function startLongPoll()')), ui);
   const connect = async () => { ui.connectWs(); sockets.push(ui.ws); await until(() => ui.wsConnected); };
@@ -264,4 +288,88 @@ test('index sync travels from plugin through UI to bridge and returns a matching
   assert.equal(acks[0].pageId, 'new-page');
   assert.equal(acks[0].success, true);
   assert.equal(ui.reindexBtn.disabled, false);
+});
+
+test('MCP reads and verifies names consistently before and after the index is warmed', { timeout: 20000 }, async t => {
+  const { loadPlugin } = await import('./helpers/plugin-vm.mjs');
+  const reservation = createServer();
+  await new Promise(resolve => reservation.listen(0, '127.0.0.1', resolve));
+  const port = reservation.address().port;
+  await new Promise(resolve => reservation.close(resolve));
+  const server = spawn(process.env.FIGMA_TEST_BINARY || 'target/debug/figma-rust-mcp',
+    ['--server', '--port', String(port)], { stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderr = ''; server.stderr.on('data', bytes => { stderr = (stderr + bytes).slice(-4000); });
+  t.after(() => server.kill());
+  const base = `http://127.0.0.1:${port}`;
+  await until(async () => { try { return (await fetch(`${base}/health`)).ok; } catch { assert.equal(server.exitCode, null, stderr); return false; } });
+
+  const layer = (id, name) => ({ id, name, type: 'RECTANGLE', width: 40, height: 20, x: 0, y: 0, visible: true, fills: [], strokes: [] });
+  const one = layer('1:1', 'Button'), two = layer('1:2', 'Button'), unique = layer('1:3', 'Unique');
+  const vmPlugin = loadPlugin({ page: { name: 'Checkout', children: [one, two, unique], selection: [one] } });
+  const page = vmPlugin.figma.currentPage;
+  for (const n of page.children) n.parent = page;
+  vmPlugin.run('clearTimeout(startupIndexTimer)');
+  t.after(() => vmPlugin.run('disposeRuntime()'));
+  const sid = vmPlugin.run('currentSessionId');
+  const sock = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${pluginToken()}&sessionId=${sid}&fileName=Fixture`);
+  t.after(() => sock.close());
+  const live = [], indexAcks = [];
+  let pluginError;
+  sock.addEventListener('message', event => {
+    const msg = JSON.parse(event.data);
+    if (msg.type === 'index-ack') indexAcks.push(msg);
+    if (!msg.operation) return;
+    live.push(msg);
+    sock.send(JSON.stringify({ type: 'ack', id: msg.id }));
+    vmPlugin.send(msg).then(() => {
+      const reply = vmPlugin.posted.findLast(m => m.id === msg.id);
+      if (!reply) throw new Error('Plugin did not reply to ' + msg.operation);
+      sock.send(JSON.stringify({ id: msg.id, sessionId: sid, success: reply.success,
+        data: reply.success ? JSON.parse(reply.dataJson) : undefined, error: reply.error }));
+    }).catch(error => { pluginError = error; });
+  });
+  await new Promise((resolve, reject) => { sock.addEventListener('open', resolve, { once: true }); sock.addEventListener('error', reject, { once: true }); });
+  let callId = 0;
+  async function rpc(name, args) {
+    const response = await fetch(`${base}/mcp`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: ++callId, method: 'tools/call', params: { name, arguments: { sessionId: sid, ...args } } }) });
+    assert.ifError(pluginError);
+    const envelope = await response.json();
+    assert.ok(envelope.result, JSON.stringify(envelope));
+    return envelope.result;
+  }
+  const verify = input => rpc('figma_verify_ui', { selector: '.fixture', ...input });
+  const inspect = input => rpc('figma_read', { operation: 'get_node_detail', ...input });
+  function assertAmbiguity(result) {
+    assert.equal(result.isError, true);
+    const text = result.content[0].text;
+    assert.match(text, /Ambiguous nodeName "Button".*explicit nodeId/);
+    assert.match(text, /"nodeId":"1:1".*"nodeId":"1:2"/);
+  }
+
+  assertAmbiguity(await verify({ nodeName: 'Button' }));
+  assertAmbiguity(await inspect({ nodeName: 'Button' }));
+
+  // Warm a partial index holding just one of the two names. Its first cached
+  // match must not override a live duplicate, but its exact ID still works.
+  const stream = { pageId: page.id, revision: 0, scanId: 'partial-index' };
+  sock.send(JSON.stringify({ ...stream, type: 'index-start', scope: { id: page.id, depth: 256, expandInstances: true } }));
+  sock.send(JSON.stringify({ ...stream, type: 'index-chunk', nodes: [{
+    id: one.id, name: one.name, type: one.type, width: one.width, height: one.height
+  }] }));
+  sock.send(JSON.stringify({ ...stream, type: 'index-update', data: { complete: false } }));
+  await until(() => indexAcks.some(ack => ack.scanId === stream.scanId && ack.success));
+  const sent = live.length;
+  assert.equal(decode(ok(await verify({ nodeId: one.id, nodeName: 'Button' }))).node.id, one.id);
+  assert.equal(live.length, sent, 'explicit ID uses the ready cache');
+  assertAmbiguity(await verify({ nodeName: 'Button' }));
+  assertAmbiguity(await inspect({ nodeName: 'Button' }));
+  assert.equal(decode(ok(await verify({ nodeName: 'Unique' }))).node.id, unique.id);
+  assert.equal(decode(ok(await verify({}))).node.id, one.id);
+  assert.equal(decode(ok(await verify({ nodeId: two.id, nodeName: 'Button' }))).node.id, two.id);
+  assert.equal(decode(ok(await inspect({ nodeId: two.id, nodeName: 'Button' }))).nodes[0].id, two.id);
+  for (const result of [await verify({ nodeName: 'Missing' }), await inspect({ nodeName: 'Missing' })]) {
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /not found.*active page.*already-loaded pages/);
+  }
 });

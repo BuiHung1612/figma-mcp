@@ -942,6 +942,7 @@ fn is_allowed_origin(origin: &str) -> bool {
 
 /// Whether a request must prove it comes from the installed plugin loader.
 fn needs_plugin_token(path: &str, origin: Option<&str>) -> bool {
+    if path.starts_with("/plugin/update/") { return true; }
     let public = path == "/health" || path.starts_with("/plugin/");
     !public && (matches!(path, "/ws" | "/poll" | "/response") || origin.is_some_and(is_plugin_origin))
 }
@@ -987,6 +988,8 @@ pub fn create_router(state: BridgeState) -> Router {
         .route("/messages", post(handle_mcp_message))
         .route("/mcp", post(handle_mcp_direct))
         .route("/plugin/version", get(handle_plugin_version))
+        .route("/plugin/update/status", get(super::updater::status))
+        .route("/plugin/update/apply", post(super::updater::apply).layer(axum::extract::DefaultBodyLimit::max(512)))
         .route("/plugin/code.js", get(handle_plugin_code))
         .route("/plugin/ui.html", get(handle_plugin_ui))
         // Large design trees arrive through /response; axum's 2MB default would 413 them.
@@ -1154,6 +1157,38 @@ mod contract_tests {
         assert_eq!(client.get(&url).header("origin", "https://evil.test").send().await.unwrap().status(), 403);
         assert_eq!(client.get(&url).header("host", "evil.test").send().await.unwrap().status(), 403);
         assert_eq!(client.get(format!("http://127.0.0.1:{port}/clear")).send().await.unwrap().status(), 405);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn updater_routes_require_pairing_and_unmanaged_service_is_manual() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = BridgeState::new(port);
+        let token = state.plugin_token.clone();
+        let router = create_router(state);
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+        let client = reqwest::Client::new();
+        let status = format!("http://127.0.0.1:{port}/plugin/update/status");
+        let apply = format!("http://127.0.0.1:{port}/plugin/update/apply");
+        // Native loopback and a foreign origin cannot bypass the pairing requirement.
+        assert_eq!(client.get(&status).send().await.unwrap().status(), 401);
+        assert_eq!(client.get(format!("{status}?token=wrong")).send().await.unwrap().status(), 401);
+        assert_eq!(client.post(&apply).json(&json!({"version": "10.4.1"})).send().await.unwrap().status(), 401);
+        assert_eq!(client.post(format!("{apply}?token={token}")).header("origin", "https://evil.test")
+            .json(&json!({"version": "10.4.1"})).send().await.unwrap().status(), 403);
+        let preflight = client.request(reqwest::Method::OPTIONS, format!("{apply}?token={token}"))
+            .header("origin", "null").header("access-control-request-method", "POST")
+            .header("access-control-request-headers", "content-type").send().await.unwrap();
+        assert!(preflight.status().is_success());
+        assert_eq!(preflight.headers().get("access-control-allow-origin").unwrap(), "*");
+        let answer: Value = client.get(format!("{status}?token={token}")).header("origin", "null")
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(answer["state"], "manual");
+        assert_eq!(answer["requiresManual"], true);
+        let rejected = client.post(format!("{apply}?token={token}")).json(&json!({"version":"10.4.1"})).send().await.unwrap();
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+        assert_eq!(rejected.json::<Value>().await.unwrap()["accepted"], false);
         server.abort();
     }
 

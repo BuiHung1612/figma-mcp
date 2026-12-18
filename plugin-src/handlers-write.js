@@ -806,8 +806,8 @@ handlers.append = async function(params) {
   var parentName = params.parentName || null;
   var childId    = params.childId    || null;
   var childName  = params.childName  || null;
-  var parent = parentId   ? (await findNodeByIdAsync(parentId))   : (parentName ? findNodeByName(parentName) : null);
-  var child  = childId    ? (await findNodeByIdAsync(childId))    : (childName  ? findNodeByName(childName)  : null);
+  var parent = parentId   ? (await findNodeByIdAsync(parentId))   : (parentName ? await findNodeByName(parentName) : null);
+  var child  = childId    ? (await findNodeByIdAsync(childId))    : (childName  ? await findNodeByName(childName)  : null);
   if (!parent || !child) throw new Error("Parent or child not found");
   parent.appendChild(child);
   return { parentId: parent.id, childId: child.id };

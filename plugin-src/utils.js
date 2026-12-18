@@ -456,45 +456,77 @@ async function findNodeByIdAsync(id) {
   return null;
 }
 
-function findNodeByName(name) {
+// A name is a selector, not an identity. Keep the existing active-page
+// preference and loaded-page fallback, but never pick the first duplicate.
+async function findNodeByName(name) {
   if (!name) return null;
-  if (figma.currentPage.name === name) return figma.currentPage;
-  // Search in selection first, then shallow children, then findOne as fallback
-  for (var i = 0; i < figma.currentPage.selection.length; i++) {
-    if (figma.currentPage.selection[i].name === name) return cacheNode(figma.currentPage.selection[i]);
-  }
-  for (var j = 0; j < figma.currentPage.children.length; j++) {
-    if (figma.currentPage.children[j].name === name) return cacheNode(figma.currentPage.children[j]);
-  }
-  var found = figma.currentPage.findOne(function(n) { return n.name === name; });
-  if (found) return cacheNode(found);
+  var active = figma.currentPage;
+  var revision = typeof nodeRevision === "number" ? nodeRevision : null;
+  var matches = [], visited = 0, incomplete = false;
+  var matchLimit = 5, scanLimit = 50000;
+  var short = function(value) {
+    var s = String(value || "");
+    return s.length > 72 ? s.slice(0, 72) + "…" : s;
+  };
+  var query = JSON.stringify(short(name));
+  var scope = "active page " + JSON.stringify(short(active.name)) + " (" + active.id + ")";
 
-  // Cross-page fallback
-  if (figma.root && figma.root.children) {
-    for (var p = 0; p < figma.root.children.length; p++) {
-      var page = figma.root.children[p];
-      if (page === figma.currentPage) continue;
-      if (page.name === name) return page;
-      // ponytail: sync callers (incl. get_design_context) can't await page.loadAsync(),
-      // so only already-loaded pages are searched; unloaded pages throw and are skipped.
-      try {
-        var pageFound = page.findOne ? page.findOne(function(n) { return n.name === name; }) : null;
-        if (pageFound) return cacheNode(pageFound);
-      } catch (e) {}
+  async function collect(page) {
+    function visit(node) {
+      if (++visited > scanLimit) { incomplete = true; return "stop"; }
+      if (node.name !== name) return;
+      matches.push({ node: node, page: page });
+      if (matches.length > matchLimit) return "stop";
+    }
+    if (visit(page) === "stop") return;
+    var children;
+    try { children = withInstanceVisibility(true, function() { return page.children; }); }
+    catch (error) {
+      // Unloaded pages are unavailable to the dynamic-page API. Never load or
+      // switch pages just to interpret an ambiguous name.
+      if (page === active) throw error;
+      return;
+    }
+    await walkTreeSliced(children || [], true, visit, null);
+  }
+
+  await collect(active);
+  if (!matches.length && !incomplete && figma.root && figma.root.children) {
+    scope += " and other already-loaded pages";
+    for (var page of figma.root.children) {
+      if (page.id === active.id) continue;
+      await collect(page);
+      if (incomplete || matches.length > matchLimit) break;
     }
   }
+  if (figma.currentPage.id !== active.id || (revision !== null && nodeRevision !== revision)) {
+    throw new Error("The document changed during name lookup. Retry with an explicit nodeId.");
+  }
 
-  return null;
+  if (matches.length > 1) {
+    var candidates = matches.slice(0, matchLimit).map(function(item) {
+      var path = [], node = item.node;
+      while (node && node.type !== "PAGE" && path.length < 5) {
+        path.unshift(short(node.name));
+        node = node.parent;
+      }
+      if (node && node.type !== "PAGE") path.unshift("…");
+      return { nodeId: item.node.id, pageId: item.page.id, page: short(item.page.name), path: path };
+    });
+    var hint = incomplete || matches.length > matchLimit ? " (first " + candidates.length + " shown)" : "";
+    throw new Error("Ambiguous nodeName " + query + " in " + scope + ". Pass an explicit nodeId. Candidates" + hint + ": " + JSON.stringify(candidates));
+  }
+  if (incomplete) throw new Error("Could not confirm that nodeName " + query + " is unique in " + scope + " (name scan limit). Use search_nodes or pass an explicit nodeId.");
+  if (!matches.length) throw new Error("Node name " + query + " not found in " + scope + ". Use search_nodes or pass an explicit nodeId; switch pages to search an unloaded page.");
+  return cacheNode(matches[0].node);
 }
 
 async function resolveNode(params) {
   if (!params) return null;
-  var id   = params.id || params.nodeId || params.node_id || params.targetId || params.target_id;
+  var id = params.id || params.nodeId || params.node_id || params.targetId || params.target_id;
   var name = params.name || params.nodeName || params.node_name;
-  var node = null;
-  if (id)   node = await findNodeByIdAsync(id);
-  if (!node && name) node = findNodeByName(name);
-  return node;
+  if (id) return findNodeByIdAsync(id);
+  return name ? findNodeByName(name) : null;
 }
 
 // Component properties live on the COMPONENT_SET for variants; Figma throws when

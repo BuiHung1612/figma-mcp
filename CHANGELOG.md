@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+
+## [10.4.0] — 2026-12-18
+
+### Added
+- Managed macOS installations now show same-major bridge updates in the Figma plugin. An explicit click stages and verifies the official binary, restarts only the bridge's service, and restores the previous binary if the new one fails its health check. Other installation modes keep the command-line update path.
+
+### Fixed
+- Name-only Figma reads and verification no longer select an arbitrary duplicate from the index. The bridge returns candidate IDs, pages and paths; choose an explicit `nodeId` for reliable repeat reads.
+- A failed write batch now reports completed operations, candidate IDs, the failed operation and what was skipped. Edits to existing nodes can remain; inspect the canvas before retrying.
+- Production write scripts no longer run in the daemon if their isolated worker cannot start.
+- Source setup, registry metadata and install commands now consistently use `figma-rust-mcp`; the existing GitHub URL and legacy service migration remain supported.
+
+### Faster index search
+- Select only the requested, deterministically ordered hits and reuse shared parent-scope checks. In a local A/B with two simulated tabs and 100,000 nodes each, warm section-search p95 fell from 99–107 ms to 36–41 ms. This is a synthetic bridge benchmark, not a Figma Desktop measurement.
+
+### Verification
+- The offline HTML benchmark checks layer coverage separately from layout and style. The bundled checkout fixture achieved 150/150 layers and 975/979 layout/style checks; four widths differ and one proprietary-font layer uses a pinned fallback.
+- CI includes plugin index, queue, write and token suites and checks the HTML fidelity gate before publishing.
+
 ## [10.3.0] — 2026-12-09
 
 ### Added

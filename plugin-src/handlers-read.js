@@ -63,7 +63,7 @@ handlers.get_selection = async function(params) {
   if (id) {
     nodes = [await findNodeByIdAsync(id)].filter(Boolean);
   } else if (nodeName) {
-    nodes = [findNodeByName(nodeName)].filter(Boolean);
+    nodes = [await findNodeByName(nodeName)].filter(Boolean);
   } else {
     nodes = [].concat(figma.currentPage.selection);
   }
@@ -108,7 +108,7 @@ handlers.get_design = async function(params) {
 
   var root;
   if (id)   root = await findNodeByIdAsync(id);
-  else if (name) root = findNodeByName(name);
+  else if (name) root = await findNodeByName(name);
   else      root = figma.currentPage;
 
   if (!root) throw new Error("Node not found: id=" + (id || "none") + " name=" + (name || "none"));
@@ -194,7 +194,7 @@ handlers.scan_design = async function(params) {
   var id = p.id, name = p.name;
   var root;
   if (id) root = await findNodeByIdAsync(id);
-  else if (name) root = findNodeByName(name);
+  else if (name) root = await findNodeByName(name);
   else root = figma.currentPage;
   if (!root) throw new Error("Node not found");
 
@@ -508,7 +508,7 @@ handlers.search_nodes = async function(params) {
   // Search scope: specific node or current page (no cross-page load — too slow on large files)
   var root;
   if (p.id) root = await findNodeByIdAsync(p.id);
-  else if (p.name) root = findNodeByName(p.name);
+  else if (p.name) root = await findNodeByName(p.name);
   else root = figma.currentPage;
 
   if (root) await walkTreeSliced([root], !!criteria.includeHidden, walkAndMatch, null);
@@ -620,7 +620,7 @@ handlers.screenshot = async function(params) {
 
   // Search by name — fast hierarchical lookup
   if (node === null && nodeName) {
-    node = findNodeByName(nodeName);
+    node = await findNodeByName(nodeName);
   }
   // Fallback: any exportable top-level node (FRAME, COMPONENT, COMPONENT_SET, SECTION)
   if (node === null) {
@@ -737,7 +737,7 @@ handlers.export_svg = async function(params) {
   var node = null;
   if (id) node = await findNodeByIdAsync(id);
   if (!node && nodeName) {
-    node = findNodeByName(nodeName);
+    node = await findNodeByName(nodeName);
   }
   if (!node && figma.currentPage.selection.length > 0) {
     node = figma.currentPage.selection[0];
@@ -760,7 +760,7 @@ handlers.export_image = async function(params) {
   var node = null;
   if (id) node = await findNodeByIdAsync(id);
   if (!node && nodeName) {
-    node = findNodeByName(nodeName);
+    node = await findNodeByName(nodeName);
   }
   if (!node && figma.currentPage.selection.length > 0) {
     node = figma.currentPage.selection[0];

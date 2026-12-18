@@ -736,7 +736,11 @@ async fn handle_tool_call_inner(bridge: BridgeHandle, params: Option<Value>) -> 
                 ToolResult::text(parts.join("\n\n"))
             } else {
                 parts.push(format!("Error: {}", exec_res.error.unwrap_or_else(|| "Unknown error".to_string())));
-                ToolResult::error(parts.join("\n\n"))
+                let mut result = ToolResult::error(parts.join("\n\n"));
+                if let Some(batch_outcome) = exec_res.result {
+                    result.content.extend(ToolResult::text(batch_outcome.to_string()).content);
+                }
+                result
             }
         }
 
@@ -982,7 +986,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_writers_of_the_same_content_all_succeed() {
-        let dir = std::env::temp_dir().join(format!("figma-mcp-store-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("figma-rust-mcp-store-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let bytes = vec![7u8; 200_000];
         let tasks: Vec<_> = (0..24).map(|_| { let (d, b) = (dir.clone(), bytes.clone()); tokio::spawn(async move { store_asset(&d, &b, "png").await }) }).collect();

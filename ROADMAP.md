@@ -1,30 +1,28 @@
-# 🗺️ Figma Rust MCP Roadmap
+# Figma Rust MCP roadmap
 
-> Current release: **v10.3.0**. Shipped detail lives in [CHANGELOG.md](CHANGELOG.md); this file only tracks what is next.
+Current release: **v10.4.0**. See the [changelog](CHANGELOG.md) for shipped
+changes and the [README](README.md) for current tools and setup.
 
----
+## Next to validate
 
-## ✅ Shipped (v2.9 → v4.0)
+- [ ] **Design-to-code coverage.** Add representative frames for image fills,
+  mixed text, variable modes and custom fonts. Check layer coverage separately
+  from rendered styles and compare the generated page with Figma for cases the
+  fixture cannot score.
+- [ ] **Large-file performance.** Recheck the
+  [synthetic index benchmark](scripts/bench-index.md) on representative files
+  and on two tabs before changing the caching or locking model.
+- [ ] **Code-to-Figma preview.** Explore drawing a temporary preview frame
+  without changing the source design.
+- [ ] **Multi-file design systems.** Explore how to review and synchronize
+  shared components and variable collections across open files.
 
-- Semantic AST pruning and `clean-spec` output for `figma_to_code`
-- Annotated screenshots (`withAnnotations`)
-- Shadcn/UI & Radix component mapping (`framework="react-shadcn"`)
-- Responsive breakpoint & flex inference
-- Realtime selection streaming over WebSocket
-- Scoped, viewport-first indexing with revisioned delta updates (v4.0.0)
+## Release policy
 
-## 🧭 Next
+- Patch: compatible fixes.
+- Minor: additive capabilities or response fields.
+- Major: breaking tool, parameter or response changes, noted in the changelog.
 
-- [ ] **Code-to-Figma live preview (`figma_preview_code`)** — render a generated React/HTML/Tailwind snippet into a temporary `[AI Preview]` frame for visual review before commit.
-- [ ] **Multi-file design system sync** — cross-file libraries and shared variable collections across open tabs.
-
-## 🏷️ Release policy
-
-- Patch: fixes only, no tool schema or response shape changes.
-- Minor: additive tools/fields; batch features into one minor instead of a release per change.
-- Major: any breaking change to tool names, parameters or response contracts — listed under **Breaking** in the changelog.
-- `--upgrade` stays on the installed major (`npm install -g figma-rust-mcp@4`); a new major is announced and needs an explicit `@latest` install.
-
----
-
-*Maintained by [@BuiHung1612](https://github.com/BuiHung1612).*
+The installed `figma-rust-mcp --upgrade` command stays on the installed major
+version. A new major requires an explicit install (for example,
+`npm install -g figma-rust-mcp@latest`).

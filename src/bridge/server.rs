@@ -386,6 +386,8 @@ pub struct BridgeInner {
     pub mcp_sse_clients: HashMap<String, tokio::sync::mpsc::UnboundedSender<JsonRpcResponse>>,
     pub tasks: HashMap<String, TaskBinding>,
     pub last_cleanup_at: u64,
+    pub(super) update_target: Option<String>,
+    pub(super) update_failure: Option<(String, u64)>,
     /// One tool lock per Figma document: tabs of the same file share it.
     pub doc_locks: HashMap<String, Arc<tokio::sync::RwLock<()>>>,
 }
@@ -439,6 +441,7 @@ pub struct BridgeState {
     pub inner: Arc<Mutex<BridgeInner>>,
     pub task_scope: Option<TaskBinding>,
     pub plugin_token: Arc<str>,
+    pub(super) update_check: Arc<super::updater::CheckCache>,
 }
 
 impl BridgeState {
@@ -453,9 +456,12 @@ impl BridgeState {
                 mcp_sse_clients: HashMap::new(),
                 tasks: HashMap::new(),
                 last_cleanup_at: 0,
+                update_target: None,
+                update_failure: None,
                 doc_locks: HashMap::new(),
             })),
             task_scope: None,
+            update_check: Arc::new(Mutex::new(None)),
             plugin_token: Uuid::new_v4().simple().to_string().into(),
         }
     }
@@ -577,6 +583,7 @@ impl BridgeState {
         let component_tail = params.get("fromPage").and_then(Value::as_u64).unwrap_or(0) > 0;
         let (rx, op_id, timeout_ms, target_sid, cache_key, cache_revision) = {
             let mut inner = self.inner.lock().await;
+            if inner.update_target.is_some() { return Err(super::updater::UPDATE_BUSY.into()); }
 
             let sid = Self::checked_session_id(&inner, session_id)?;
 
@@ -1232,6 +1239,7 @@ impl BridgeState {
     pub async fn tool_target(&self, target: Option<&str>, task_id: Option<&str>, allow_disconnected: bool)
         -> Result<(String, Arc<tokio::sync::RwLock<()>>, Option<TaskBinding>), String> {
         let mut inner = self.inner.lock().await;
+        if inner.update_target.is_some() { return Err(super::updater::UPDATE_BUSY.into()); }
         let task = match task_id {
             Some(id) => Some(inner.tasks.get(id).cloned().ok_or_else(|| format!("Unknown taskId '{id}'. Start a task with figma_status task=start."))?),
             None => None,
@@ -1252,6 +1260,23 @@ impl BridgeState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn update_activation_stops_queued_tool_and_direct_dispatch() {
+        let state = BridgeState::new(0);
+        {
+            let mut inner = state.inner.lock().await;
+            let mut session = Session::new("tab".into(), None);
+            session.last_poll_at = now_ms();
+            inner.sessions.insert("tab".into(), session);
+            inner.update_target = Some("10.4.1".into());
+        }
+        assert_eq!(state.tool_target(Some("tab"), None, false).await.unwrap_err(), super::super::updater::UPDATE_BUSY);
+        assert_eq!(state.send_operation("create", json!({}), Some("tab")).await.unwrap_err(), super::super::updater::UPDATE_BUSY);
+        assert!(state.inner.lock().await.op_to_session.is_empty());
+        state.inner.lock().await.update_target = None;
+        assert!(state.tool_target(Some("tab"), None, false).await.is_ok());
+    }
 
     #[tokio::test]
     async fn tabs_of_one_document_share_a_tool_lock() {

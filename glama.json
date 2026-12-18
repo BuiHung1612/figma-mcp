@@ -2,13 +2,17 @@
   "$schema": "https://glama.ai/mcp/schemas/server.json",
   "name": "figma-rust-mcp",
   "display_name": "Figma Rust MCP",
-  "description": "Bidirectional Figma Rust MCP bridge — AI draws UI on Figma canvas and reads designs back. No API key needed.",
-  "version": "2.6.0",
+  "description": "Local Rust MCP for Figma Desktop. Inspect and edit designs. Export HTML, tokens, and assets.",
+  "version": "10.4.0",
   "repository": "https://github.com/BuiHung1612/figma-mcp",
   "homepage": "https://github.com/BuiHung1612/figma-mcp#readme",
   "license": "MIT",
   "author": "BuiHung1612",
-  "categories": ["design", "figma", "ui-generation"],
+  "categories": [
+    "design",
+    "figma",
+    "ui-generation"
+  ],
   "features": {
     "tools": true,
     "prompts": false,
@@ -17,94 +21,517 @@
   "tools": [
     {
       "name": "figma_status",
-      "description": "Check whether the Figma plugin bridge is connected. Always call this first to confirm the plugin is running before any other tool.",
+      "description": "Check the connection, list open Figma tabs, and manage task-scoped frame reservations.",
       "inputSchema": {
-        "type": "object",
-        "properties": {},
-        "required": []
-      }
-    },
-    {
-      "name": "figma_write",
-      "description": "Execute JavaScript code to create or modify designs in Figma. Supports create, modify, delete, clone, group, ungroup, flatten, resize, batch operations. Design tokens: createVariableCollection, createVariable, setVariableValue, addVariableMode, renameVariableMode, removeVariableMode, applyVariable, setFrameVariableMode, clearFrameVariableMode, createPaintStyle, createTextStyle, createComponent. Code runs in a sandboxed VM.",
-      "inputSchema": {
-        "type": "object",
         "properties": {
-          "code": {
-            "type": "string",
-            "description": "JavaScript using figma.create(), figma.modify(), figma.setPage(), etc."
+          "frameId": {
+            "description": "task=start: independent FRAME under PAGE/SECTION, without component definitions.",
+            "type": "string"
+          },
+          "sessionId": {
+            "description": "Exact tab ID; required for task actions when multiple tabs are connected.",
+            "type": "string"
+          },
+          "task": {
+            "description": "Frame reservation action (optional).",
+            "enum": [
+              "start",
+              "end",
+              "list"
+            ],
+            "type": "string"
+          },
+          "taskId": {
+            "description": "task=end: the taskId returned by start.",
+            "type": "string"
           }
         },
-        "required": ["code"]
+        "required": [],
+        "type": "object"
       }
     },
     {
       "name": "figma_read",
-      "description": "Read design data from Figma — extract node trees, colors, typography, spacing, and screenshots. Operations: get_selection, get_design, get_page_nodes, screenshot, export_svg, get_styles, get_local_components, get_viewport, get_variables, get_node_detail, export_image, search_nodes, scan_design.",
+      "description": "Read or search nodes, selection, styles and tokens, and export screenshots and assets.",
       "inputSchema": {
-        "type": "object",
         "properties": {
-          "operation": {
-            "type": "string",
-            "enum": [
-              "get_selection", "get_design", "get_page_nodes", "screenshot",
-              "export_svg", "get_styles", "get_local_components", "get_viewport",
-              "get_variables", "get_node_detail", "export_image", "search_nodes",
-              "scan_design"
-            ],
-            "description": "The read operation to perform."
+          "absolute": {
+            "description": "get_selection: absoluteBoundingBox on every node.",
+            "type": "boolean"
           },
-          "nodeId": {
-            "type": "string",
-            "description": "Target node ID (optional — omit to use current selection)."
+          "collection": {
+            "description": "search_variables collection filter.",
+            "type": "string"
           },
-          "nodeName": {
-            "type": "string",
-            "description": "Target node name (alternative to nodeId)."
-          },
-          "scale": {
-            "type": "number",
-            "description": "Export scale for screenshot (default 1)."
+          "cursor": {
+            "description": "nextCursor from the previous page; send with limit only.",
+            "type": "string"
           },
           "depth": {
-            "type": "string",
-            "description": "Tree depth for get_design/get_selection. Number (default 10) or 'full'."
-          },
-          "format": {
-            "type": "string",
-            "description": "Image format for export_image: 'png' (default) or 'jpg'."
+            "description": "Default: page 0, frame full.",
+            "oneOf": [
+              {
+                "maximum": 256,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "enum": [
+                  "full"
+                ],
+                "type": "string"
+              }
+            ]
           },
           "detail": {
-            "type": "string",
-            "description": "Detail level: 'minimal' (~5% tokens), 'compact' (~30%), 'full' (default)."
+            "description": "get_spec, read_nodes, inspect_node, get_selection: 'compact' (default) is lossless _compression when smaller, see _compression.decode; 'full' is the raw payload.",
+            "type": "string"
+          },
+          "expandInstances": {
+            "description": "Read instance children (default false; scan_design true).",
+            "type": "boolean"
+          },
+          "fields": {
+            "description": "Node field groups; default geometry, content.",
+            "items": {
+              "enum": [
+                "geometry",
+                "content",
+                "text",
+                "style",
+                "layout",
+                "tokens",
+                "component"
+              ],
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "format": {
+            "description": "export_image format (default png).",
+            "enum": [
+              "png",
+              "jpg"
+            ],
+            "type": "string"
+          },
+          "includeComponents": {
+            "description": "refresh: also index the component catalogue.",
+            "type": "boolean"
           },
           "includeHidden": {
-            "type": "boolean",
-            "description": "Include invisible nodes in results. Default false."
+            "description": "Include hidden layers (default false).",
+            "type": "boolean"
+          },
+          "limit": {
+            "description": "Nodes per page (default 200, max 500); search_nodes results (default 30, max 100); search_styles/search_variables (default 50, max 200); get_local_components (default 200, max 500). Larger values are clamped.",
+            "maximum": 500,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "maxBytes": {
+            "description": "get_spec page byte target (default 24000).",
+            "maximum": 1000000,
+            "minimum": 1024,
+            "type": "integer"
+          },
+          "maxNodes": {
+            "description": "get_selection/scan_design only: node budget; truncation sets meta.nodesTruncated. get_spec pages with limit/maxBytes/cursor instead.",
+            "type": "number"
+          },
+          "mode": {
+            "description": "get_spec: overview (default, depth 2), spec (one section deep), detail (one node), outline (whole subtree as one line per layer: text styles, spacing, colors with token names; vectors pruned, repeated siblings collapsed — the cheapest way to implement a design).",
+            "enum": [
+              "overview",
+              "spec",
+              "detail",
+              "outline"
+            ],
+            "type": "string"
+          },
+          "nodeId": {
+            "description": "Target node; omit for the selection.",
+            "type": "string"
+          },
+          "nodeIds": {
+            "description": "One read operation (get_spec, read_nodes, inspect_node, get_css, subtree, typography, ...; not exports/refresh) over many nodes in ONE call, same other arguments, e.g. {operation:'get_spec', mode:'outline', nodeIds:[...]} for every frame of a section. Prefer this to one call per node.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "nodeName": {
+            "description": "Alternative to nodeId.",
+            "type": "string"
+          },
+          "nodeType": {
+            "description": "search_nodes type filter (FRAME, TEXT, INSTANCE...).",
+            "type": "string"
+          },
+          "operation": {
+            "description": "read_nodes returns flat nodes {schemaVersion, nodes, nextCursor, complete}; instances stay opaque unless expandInstances.",
+            "enum": [
+              "get_selection",
+              "read_nodes",
+              "inspect_node",
+              "get_spec",
+              "get_page_nodes",
+              "scan_design",
+              "get_css",
+              "search_nodes",
+              "search_components",
+              "search_styles",
+              "search_variables",
+              "subtree",
+              "typography",
+              "index_status",
+              "refresh",
+              "rules",
+              "get_styles",
+              "get_variables",
+              "get_tokens",
+              "get_local_components",
+              "get_component_map",
+              "get_unmapped_components",
+              "get_viewport",
+              "screenshot",
+              "export_image",
+              "export_svg",
+              "batch"
+            ],
+            "type": "string"
+          },
+          "operations": {
+            "description": "operation=batch: up to 30 figma_read argument objects (no batch, refresh or exports) run at most 6 at a time in one call; returns {results:[{operation, target, ok, result}]}.",
+            "items": {
+              "type": "object"
+            },
+            "maxItems": 30,
+            "type": "array"
+          },
+          "outputPath": {
+            "description": "Save exports or the full get_spec scope to this file; returns the path. Absolute path.",
+            "type": "string"
+          },
+          "precision": {
+            "description": "get_selection/scan_design only: rounded uses integer geometry (get_spec and read_nodes are always exact).",
+            "enum": [
+              "exact",
+              "rounded"
+            ],
+            "type": "string"
+          },
+          "queries": {
+            "description": "operation=search_nodes: several queries in one call.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "query": {
+            "description": "search_* text.",
+            "type": "string"
+          },
+          "scale": {
+            "description": "screenshot (default 1) / export_image (default 2) scale.",
+            "type": "number"
+          },
+          "sessionId": {
+            "description": "Target a specific Figma file/tab when multiple are connected. Omit when exactly one tab is connected; with several tabs an exact sessionId is required (automatic tab switching is disabled).",
+            "type": "string"
+          },
+          "styleType": {
+            "description": "search_styles filter.",
+            "enum": [
+              "PAINT",
+              "TEXT",
+              "EFFECT"
+            ],
+            "type": "string"
+          },
+          "taskId": {
+            "description": "Frame task ID returned by figma_status task=start. Pins the tab and confines writes to its frame.",
+            "type": "string"
+          },
+          "withAnnotations": {
+            "description": "screenshot: numbered bounding-box overlays.",
+            "type": "boolean"
+          },
+          "zoomIcons": {
+            "description": "get_spec mode=outline: also save 4x PNG crops of up to 12 icons and list their paths.",
+            "type": "boolean"
           }
         },
-        "required": ["operation"]
+        "required": [
+          "operation"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "figma_write",
+      "description": "Run sandboxed JavaScript to create or edit a Figma design.",
+      "inputSchema": {
+        "properties": {
+          "code": {
+            "description": "JavaScript using figma.render(), figma.create(), figma.modify(), figma.byKey(), etc.",
+            "type": "string"
+          },
+          "sessionId": {
+            "description": "Target a specific Figma file/tab when multiple are connected. Omit when exactly one tab is connected; with several tabs an exact sessionId is required (automatic tab switching is disabled).",
+            "type": "string"
+          },
+          "taskId": {
+            "description": "Frame task ID returned by figma_status task=start. Pins the tab and confines writes to its frame.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
       }
     },
     {
       "name": "figma_docs",
-      "description": "Get the full API reference for figma_write — all operations, parameters, and code examples. Always call this before writing non-trivial draw code.",
+      "description": "Get the reference for Figma design and write operations.",
       "inputSchema": {
-        "type": "object",
-        "properties": {},
-        "required": []
+        "properties": {
+          "section": {
+            "description": "Omit for quick start + rules.",
+            "enum": [
+              "rules",
+              "layout",
+              "api",
+              "tokens",
+              "icons"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "name": "figma_prepare_design",
+      "description": "Prepare a Figma design for implementation with assets, specs, and shared styles.",
+      "inputSchema": {
+        "properties": {
+          "createBarrel": {
+            "description": "only=assets: write an index.ts barrel in iconDir (default true).",
+            "type": "boolean"
+          },
+          "detail": {
+            "description": "Default compact omits the duplicate colorPalette; full retains it.",
+            "enum": [
+              "compact",
+              "full"
+            ],
+            "type": "string"
+          },
+          "iconDir": {
+            "description": "Project directory where SVG icons should be exported (e.g. 'src/assets/icons' or 'assets/images'). Default: 'src/assets/icons'. Absolute path.",
+            "type": "string"
+          },
+          "imageDir": {
+            "description": "only=assets: directory for raster images (default 'public/images'). Absolute path.",
+            "type": "string"
+          },
+          "nodeId": {
+            "description": "Target Figma frame / screen node ID (omit to use active selection).",
+            "type": "string"
+          },
+          "only": {
+            "description": "Run one part only: assets export or codebase component matching.",
+            "enum": [
+              "assets",
+              "components"
+            ],
+            "type": "string"
+          },
+          "outputPath": {
+            "description": "Save the grounding pack and raw design nodes to JSON outside model context; return coverage, screenshot path and warnings only. Absolute path.",
+            "type": "string"
+          },
+          "projectDir": {
+            "description": "Base directory of your project for component discovery (default: '.'). Absolute path.",
+            "type": "string"
+          },
+          "sessionId": {
+            "description": "Target a specific Figma file/tab.",
+            "type": "string"
+          },
+          "taskId": {
+            "description": "Frame task ID returned by figma_status task=start. Pins the tab and confines writes to its frame.",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "name": "figma_to_code",
+      "description": "Export Figma designs to HTML, scaffold projects, or export design tokens.",
+      "inputSchema": {
+        "properties": {
+          "collection": {
+            "description": "target=tokens: filter by variable collection name.",
+            "type": "string"
+          },
+          "componentDir": {
+            "description": "target=project: component directory (default 'src/components/ui').",
+            "type": "string"
+          },
+          "componentName": {
+            "description": "target=project only: component name. Ignored for HTML.",
+            "type": "string"
+          },
+          "format": {
+            "description": "target=tokens: output format (default css).",
+            "enum": [
+              "css",
+              "tailwind",
+              "typescript",
+              "w3c",
+              "json"
+            ],
+            "type": "string"
+          },
+          "framework": {
+            "description": "Component conversion output: 'html' only (default). 'react-tailwind' is accepted only by target=project.",
+            "enum": [
+              "html",
+              "react-tailwind"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "description": "target=project: max components, 1-100 (default 30).",
+            "type": "integer"
+          },
+          "mode": {
+            "description": "target=tokens: one mode (e.g. Light, Dark); omit for all modes.",
+            "type": "string"
+          },
+          "nodeId": {
+            "description": "Target Figma node ID. Omit to use the current canvas selection.",
+            "type": "string"
+          },
+          "nodeName": {
+            "description": "Target node name (alternative to nodeId).",
+            "type": "string"
+          },
+          "outputPath": {
+            "description": "Optional absolute file path to save the HTML page (e.g. '/abs/path/success.html').",
+            "type": "string"
+          },
+          "overwrite": {
+            "description": "target=project: replace existing files and components already in the codebase.",
+            "type": "boolean"
+          },
+          "prefix": {
+            "description": "target=tokens: CSS variable prefix.",
+            "type": "string"
+          },
+          "projectDir": {
+            "description": "target=project: project root; other paths are relative to it (default '.'). Absolute path.",
+            "type": "string"
+          },
+          "sessionId": {
+            "description": "Target a specific Figma file/tab when multiple are connected.",
+            "type": "string"
+          },
+          "sharedDir": {
+            "description": "Absolute folder for the shared tokens.css, fonts.css and assets/ (SVG/PNG files, deduplicated by content). Needs an absolute outputPath; pages link them by relative path. Re-running adds to the files.",
+            "type": "string"
+          },
+          "stylesPath": {
+            "description": "target=project: global CSS path (default 'src/styles/globals.css').",
+            "type": "string"
+          },
+          "tailwindConfigPath": {
+            "description": "target=project: Tailwind config path (default 'tailwind.config.ts'; skipped for html unless given).",
+            "type": "string"
+          },
+          "target": {
+            "description": "component (default): one node to code. tokens: design tokens file. project: scaffold design system.",
+            "enum": [
+              "component",
+              "tokens",
+              "project"
+            ],
+            "type": "string"
+          },
+          "taskId": {
+            "description": "Frame task ID returned by figma_status task=start. Pins the tab and confines writes to its frame.",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "name": "figma_verify_ui",
+      "description": "Compare extracted Figma design values with an implementation.",
+      "inputSchema": {
+        "properties": {
+          "computedStyles": {
+            "description": "Computed CSS from the browser: font-size in px, font-weight numeric, font-family, plus layout/paint properties. For mixed text provide segments as an ordered array of CSS objects matching the Figma segments. Typography is checked per node/run without rounding to standard sizes.",
+            "type": "object"
+          },
+          "nodeId": {
+            "description": "Figma node ID to compare against (omit to use active selection).",
+            "type": "string"
+          },
+          "nodeName": {
+            "description": "Figma node name (alternative to nodeId).",
+            "type": "string"
+          },
+          "rendered": {
+            "description": "{texts:[string], iconCount:number, shadowCount:number} measured in the page (measureSnippet output); enables the missing_in_render report.",
+            "type": "object"
+          },
+          "selector": {
+            "description": "CSS selector of the rendered element. With selector and no computedStyles the reply is a measureSnippet to run in the page.",
+            "type": "string"
+          },
+          "sessionId": {
+            "description": "Target a specific Figma file/tab.",
+            "type": "string"
+          },
+          "taskId": {
+            "description": "Frame task ID returned by figma_status task=start. Pins the tab and confines writes to its frame.",
+            "type": "string"
+          },
+          "url": {
+            "description": "Target localhost dev URL to inspect (optional context).",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
       }
     }
   ],
   "installation": {
-    "npm": "npx figma-ui-mcp@latest",
+    "npm": "npx -y figma-rust-mcp@latest",
     "config": {
       "mcpServers": {
-        "figma-ui-mcp": {
+        "figma-rust-mcp": {
           "command": "npx",
-          "args": ["-y", "figma-ui-mcp@latest"]
+          "args": [
+            "-y",
+            "figma-rust-mcp@latest"
+          ]
         }
       }
     }
-  }
+  },
+  "maintainers": [
+    "BuiHung1612"
+  ]
 }
