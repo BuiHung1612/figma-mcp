@@ -1,7 +1,7 @@
 // Compares generated HTML's computed layout/style with a get_design_context fixture.
 import { execFileSync, spawn } from 'node:child_process';
-import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -154,11 +154,13 @@ function prepareDocument(html, dir) {
   return html.replace('<head>', `<head>${csp}`).replace(tailwindScript, () => `<style>${fonts}\n${css}</style>`);
 }
 
-async function launchChrome(profile) {
+function launchChrome(profile) {
   const chrome = spawn(chromePath, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
     '--disable-background-networking', '--disable-component-update', '--disable-sync', '--no-first-run',
     '--hide-scrollbars', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
-  const portPromise = new Promise((resolve, reject) => {
+  // Register before waiting for DevTools; even startup failure must await process close.
+  const closed = new Promise(resolve => chrome.once('close', resolve));
+  const port = new Promise((resolve, reject) => {
     let log = '';
     const timer = setTimeout(() => reject(new Error('Timed out waiting for headless Chrome')), 15_000);
     chrome.once('error', err => { clearTimeout(timer); reject(err); });
@@ -169,8 +171,7 @@ async function launchChrome(profile) {
       if (m) { clearTimeout(timer); resolve(m[1]); }
     });
   });
-  try { return { chrome, port: await portPromise }; }
-  catch (err) { chrome.kill(); throw err; }
+  return { chrome, closed, port };
 }
 
 async function cdpPage(port) {
@@ -191,9 +192,14 @@ async function cdpPage(port) {
     const msg = JSON.parse(e.data);
     if (pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
   };
-  const send = (method, params = {}) => new Promise((resolve, reject) => {
+  ws.onclose = () => {
+    for (const notify of pending.values()) notify({ error: { message: 'DevTools connection closed' } });
+    pending.clear();
+  };
+  const send = (method, params = {}, timeout = 15_000) => new Promise((resolve, reject) => {
+    if (ws.readyState !== WebSocket.OPEN) { reject(new Error(`${method}: DevTools connection is not open`)); return; }
     const msgId = ++id;
-    const timer = setTimeout(() => { pending.delete(msgId); reject(new Error(`${method}: timed out`)); }, 15_000);
+    const timer = setTimeout(() => { pending.delete(msgId); reject(new Error(`${method}: timed out`)); }, timeout);
     pending.set(msgId, msg => {
       clearTimeout(timer);
       if (msg.error) reject(new Error(`${method}: ${msg.error.message}`));
@@ -202,6 +208,32 @@ async function cdpPage(port) {
     ws.send(JSON.stringify({ id: msgId, method, params }));
   });
   return { send, close: () => ws.close() };
+}
+
+async function waitForClose(closed, ms) {
+  let timer;
+  try {
+    return await Promise.race([
+      closed.then(() => true),
+      new Promise(resolve => { timer = setTimeout(() => resolve(false), ms); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function stopChrome(session, page) {
+  try {
+    // Chrome may close its socket before replying. Process close is the authority here.
+    if (page) await page.send('Browser.close', {}, 1500).catch(() => {});
+  } finally {
+    page?.close();
+  }
+  if (!session || await waitForClose(session.closed, page ? 2500 : 0)) return;
+  session.chrome.kill('SIGTERM');
+  if (await waitForClose(session.closed, 2500)) return;
+  session.chrome.kill('SIGKILL');
+  if (!(await waitForClose(session.closed, 2500))) throw new Error('Headless Chrome did not close');
 }
 
 async function measure(page, file, dir) {
@@ -240,11 +272,10 @@ async function main() {
   if (typeof WebSocket !== 'function') throw new Error('The benchmark needs Node.js 22+ (built-in WebSocket)');
   const { files, min, minCoverage, showAll } = parseArgs(process.argv.slice(2));
   const dir = mkdtempSync(join(tmpdir(), 'codegen-accuracy-'));
-  let chrome, page, failed = false;
+  let session, page, benchmarkError, failed = false;
   try {
-    const session = await launchChrome(join(dir, 'chrome'));
-    chrome = session.chrome;
-    page = await cdpPage(session.port);
+    session = launchChrome(join(dir, 'chrome'));
+    page = await cdpPage(await session.port);
     const { product } = await page.send('Browser.getVersion');
     console.log(`Renderer: ${product} (${process.platform}/${process.arch})`);
     for (const file of files) {
@@ -260,14 +291,19 @@ async function main() {
       if (coverage < minCoverage) { console.error(`  Coverage below --min-coverage ${minCoverage}%`); failed = true; }
       if (!total || (min != null && accuracy < min)) { console.error(min != null ? `  Style/layout below --min ${min}% (or no checks)` : '  No style/layout checks'); failed = true; }
     }
+  } catch (err) {
+    benchmarkError = err;
+    throw err;
   } finally {
-    page?.close();
-    if (chrome?.exitCode === null) {
-      const exited = once(chrome, 'exit');
-      chrome.kill();
-      await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 3000).unref())]);
+    try {
+      await stopChrome(session, page);
+      // Linux Chrome helpers can finish writing after its parent closes. Node's
+      // recursive removal retries ENOTEMPTY/EBUSY/EPERM with bounded backoff.
+      await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch (cleanupError) {
+      if (!benchmarkError) throw cleanupError;
+      console.error(`Benchmark cleanup also failed: ${cleanupError.message}`);
     }
-    rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
   }
   if (failed) process.exitCode = 1;
 }
