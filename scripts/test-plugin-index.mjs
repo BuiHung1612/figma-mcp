@@ -138,3 +138,69 @@ test('nothing is scanned in the background until refresh asks for it', async () 
   await p.handlers.index_refresh({});
   await until(() => updates(p).length === 3);
 });
+
+function pageWithButtons() {
+  const leaf = (id, name = 'Button') => ({ id, name, type: 'RECTANGLE', x: 1, y: 2,
+    width: 12, height: 8, visible: true, fills: [], strokes: [] });
+  const one = leaf('1:1'), two = leaf('1:2'), unique = leaf('1:3', 'Unique');
+  const checkout = { id: '2:1', name: 'Checkout', type: 'FRAME', children: [one, unique] };
+  const cart = { id: '2:2', name: 'Cart', type: 'FRAME', children: [two] };
+  for (const [n, p] of [[one, checkout], [two, cart], [unique, checkout]]) n.parent = p;
+  return { one, two, unique, checkout, cart };
+}
+
+test('name-only read/verify rejects duplicate exact names even if one match is selected', async () => {
+  const { one, two, checkout, cart } = pageWithButtons();
+  const p = loadPlugin({ page: { name: 'Shopping', children: [checkout, cart], selection: [one] } });
+  checkout.parent = cart.parent = p.figma.currentPage;
+  const params = { name: 'Button', depth: 0 };
+  await assert.rejects(() => p.handlers.read_nodes(params), error => {
+    assert.match(error.message, /Ambiguous nodeName "Button".*active page.*Pass an explicit nodeId/);
+    const candidates = JSON.parse(error.message.split('Candidates: ')[1]);
+    assert.deepEqual(candidates, [
+      { nodeId: one.id, pageId: '0:1', page: 'Shopping', path: ['Checkout', 'Button'] },
+      { nodeId: two.id, pageId: '0:1', page: 'Shopping', path: ['Cart', 'Button'] },
+    ]);
+    return true;
+  });
+  await assert.rejects(() => p.handlers.get_design_context(params), /Ambiguous nodeName/);
+  const byId = await p.handlers.get_design_context({ ...params, id: two.id });
+  assert.equal(byId.nodeId, two.id);
+  await assert.rejects(() => p.handlers.get_design_context({ ...params, id: '999:1' }), /999:1/);
+  assert.equal((await p.handlers.get_design_context({})).nodeId, one.id, 'omitting the target still uses selection');
+});
+
+test('exact names retain active-page priority and use only already-loaded pages on a miss', async () => {
+  const { one, unique, checkout } = pageWithButtons();
+  const makePage = (id, name, nodeId, nodeName) => {
+    const page = { id, name, type: 'PAGE', children: [] };
+    page.children = [{ id: nodeId, name: nodeName, parent: page, type: 'RECTANGLE' }];
+    return page;
+  };
+  const other = makePage('0:2', 'Components', '3:1', 'Button');
+  const loadedA = makePage('0:3', 'Marketing', '3:2', 'Footer');
+  const loadedB = makePage('0:4', 'Docs', '3:3', 'Footer');
+  let loaded = 0;
+  const unloaded = { id: '0:5', name: 'Unloaded', type: 'PAGE', async loadAsync() { loaded++; },
+    get children() { throw new Error('Page must be loaded'); } };
+  const p = loadPlugin({ page: { name: 'Design', children: [checkout] }, pages: [other, loadedA, loadedB, unloaded] });
+  checkout.parent = p.figma.currentPage;
+  assert.equal((await p.handlers.read_nodes({ name: 'Unique', depth: 0 })).nodes[0].id, unique.id);
+  assert.equal((await p.handlers.read_nodes({ name: 'Button', depth: 0 })).nodes[0].id, one.id);
+  assert.equal((await p.run('findNodeByName("Components")')).id, other.id);
+  await assert.rejects(() => p.run('findNodeByName("Footer")'),
+    /already-loaded pages.*"nodeId":"3:2".*"page":"Marketing".*"nodeId":"3:3".*"page":"Docs"/);
+  await assert.rejects(() => p.handlers.read_nodes({ name: 'Unknown' }), /not found.*already-loaded pages.*explicit nodeId/);
+  assert.equal(loaded, 0);
+});
+
+test('a large number of duplicate names gives a bounded candidate list', async () => {
+  const page = makePage(1, 12);
+  page.children[0].children.forEach(n => { n.name = 'Repeated'; });
+  const p = loadPlugin({ page });
+  await assert.rejects(() => p.handlers.read_nodes({ name: 'Repeated' }), error => {
+    assert.match(error.message, /Candidates \(first 5 shown\)/);
+    assert.equal(JSON.parse(error.message.split('Candidates (first 5 shown): ')[1]).length, 5);
+    return true;
+  });
+});

@@ -240,23 +240,6 @@ pub(super) async fn figma_read(bridge: BridgeHandle, args: Value) -> ToolResult 
                                 data["cached"] = json!(true);
                                 return ToolResult::text(serde_json::to_string(&data).unwrap_or_default());
                             }
-                        } else if operation == "get_node_detail" {
-                            let node_id = args.get("nodeId").or_else(|| args.get("id")).and_then(|v| v.as_str());
-                            let node_name = args.get("nodeName").or_else(|| args.get("name")).and_then(|v| v.as_str());
-                            let matched = if let Some(id) = node_id {
-                                idx.get_node(id)
-                            } else if let Some(name) = node_name {
-                                idx.get_node_by_name(name)
-                            } else {
-                                None
-                            };
-                            if let Some(n) = matched.filter(|node| node.has_details()) {
-                                let mut detail = n.to_css_spec();
-                                if let Some(obj) = detail.as_object_mut() {
-                                    obj.insert("cached".to_string(), json!(true));
-                                }
-                                return ToolResult::text(serde_json::to_string(&detail).unwrap_or_default());
-                            }
                         }
                     }
                 }

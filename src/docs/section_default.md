@@ -48,7 +48,7 @@ When the user says "this frame" or "the selected one", read it first: `figma_rea
 
 - Each `figma_write` call is a fresh sandbox. Find earlier nodes with `figma.byKey(key)`; ids also work.
 - Every call is checked strictly: an unknown or misplaced key (a text key on a frame, `layoutAlign`) throws before anything changes.
-- A call that throws removes the nodes it created; edits to existing nodes stay. `figma.batch([...])` is all-or-nothing the same way.
+- A call that throws removes the nodes it created; edits to existing nodes stay. `figma.batch([...])` stops at the first failure and removes its new nodes, but earlier edits and deletes can remain. Use the reported operation indexes and IDs to inspect what happened before retrying.
 - Each `figma_write` is one undo step in Figma.
 - Modern JS works (`const`, arrow functions, `?.`, `??`, spread, template literals). No `require`, `fetch`, `setTimeout`, `process` or `fs`.
 - Every `figma.*` call returns a Promise — `await` it. `return` a value to get it back as JSON.

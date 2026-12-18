@@ -184,36 +184,22 @@ pub(super) async fn figma_verify_ui(bridge: BridgeHandle, args: Value) -> ToolRe
     let mut resolved_node_id = node_id.map(String::from);
     let mut resolved_node_name = node_name.map(String::from).unwrap_or_else(|| "Unknown".to_string());
 
-    // Try resolving from In-Memory Index first
-    if let BridgeHandle::Direct(ref state) = bridge {
-        let inner = state.inner.lock().await;
-        let sid = crate::bridge::server::BridgeState::resolve_session_id(&inner, session_id);
-        if let Some(session) = inner.sessions.get(&sid) {
-            if let Some(ref idx) = session.index {
-                if idx.is_ready() {
-                    let matched = if let Some(ref id) = resolved_node_id {
-                        idx.get_node(id)
-                    } else if let Some(name) = node_name {
-                        idx.get_node_by_name(name)
-                    } else if let Some(ref active) = session.active_selection {
-                        if let Some(first) = active.selection.first() {
-                            resolved_node_id = first.get("id").and_then(|v| v.as_str()).map(String::from);
-                            if let Some(ref id) = resolved_node_id {
-                                idx.get_node(id)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                    if let Some(node) = matched {
+    // IDs can safely use the index. A name-only request goes through the
+    // same live lookup as read_nodes: a partial/cold/stale index cannot prove
+    // uniqueness, and cache iteration order must never choose a layer.
+    if node_id.is_some() || node_name.is_none() {
+        if let BridgeHandle::Direct(ref state) = bridge {
+            let inner = state.inner.lock().await;
+            let sid = crate::bridge::server::BridgeState::resolve_session_id(&inner, session_id);
+            if let Some(session) = inner.sessions.get(&sid) {
+                if let Some(idx) = session.index.as_ref().filter(|idx| idx.is_ready()) {
+                    let cached_id = node_id.or_else(|| {
+                        session.active_selection.as_ref()?.selection.first()?.get("id")?.as_str()
+                    });
+                    if let Some(node) = cached_id.and_then(|id| idx.get_node(id)).filter(|node| node.has_details()) {
                         resolved_node_id = Some(node.id.clone());
                         resolved_node_name = node.name.clone();
-                        if node.has_details() { figma_spec = Some(node.to_css_spec()); }
+                        figma_spec = Some(node.to_css_spec());
                     }
                 }
             }
@@ -223,18 +209,21 @@ pub(super) async fn figma_verify_ui(bridge: BridgeHandle, args: Value) -> ToolRe
     // Fallback to Live Plugin Query if not found in index
     if figma_spec.is_none() {
         if !bridge.is_plugin_connected(session_id).await {
+            if node_id.is_none() && node_name.is_some() {
+                return ToolResult::error("Figma plugin not connected. Name lookup needs the live page to check for duplicates; reconnect or pass a valid indexed nodeId.");
+            }
             return ToolResult::error("Figma plugin not connected and node not found in memory index. Please connect the plugin or provide a valid indexed nodeId.");
         }
 
         let mut op_params = json!({});
         if let Some(ref id) = resolved_node_id { op_params["id"] = json!(id); }
-        if let Some(name) = node_name { op_params["name"] = json!(name); }
+        else if let Some(name) = node_name { op_params["name"] = json!(name); }
 
         op_params["expandInstances"] = json!(true);
         match bridge.send_operation("get_design_context", op_params, session_id).await {
             Ok(data) => {
                 resolved_node_name = data.get("name").and_then(|v| v.as_str()).unwrap_or(&resolved_node_name).to_string();
-                if let Some(id) = data.get("id").and_then(|v| v.as_str()) {
+                if let Some(id) = data.get("nodeId").or_else(|| data.get("id")).and_then(Value::as_str) {
                     resolved_node_id = Some(id.to_string());
                 }
                 figma_spec = Some(data);

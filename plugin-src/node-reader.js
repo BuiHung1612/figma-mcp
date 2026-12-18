@@ -123,7 +123,7 @@ handlers.read_nodes = async function(params) {
       if (p[flag] !== undefined && typeof p[flag] !== "boolean") throw new Error(flag + " must be boolean");
     }
     var page = figma.currentPage;
-    var root = p.id === page.id ? page : p.id ? await findNodeByIdAsync(p.id) : p.name ? findNodeByName(p.name) : page.selection && page.selection[0] || page;
+    var root = p.id === page.id ? page : p.id ? await findNodeByIdAsync(p.id) : p.name ? await findNodeByName(p.name) : page.selection && page.selection[0] || page;
     if (!root || root.removed) throw new Error("Node not found");
     var ancestor = root;
     while (ancestor && ancestor.type !== "PAGE") ancestor = ancestor.parent;

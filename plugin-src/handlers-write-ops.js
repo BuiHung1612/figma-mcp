@@ -233,28 +233,77 @@ handlers.set_selection = async function(params) {
 
 handlers.setSelection = handlers.set_selection;
 
-// batch — execute multiple operations in one call
-// Supported operations: create, modify, delete (single or batch ids), append, clone
-// All or nothing: stops at the first failing op, removes the nodes the batch
-// created and throws. Returns each op's result in order.
+// Keep only bounded, useful references in a failed-batch report. A failed
+// operation's inputs are candidates, not confirmed changes.
+var BATCH_REPORT_ID_LIMIT = 20;
+function batchNodeIds(values) {
+  var ids = [];
+  for (var i = 0; i < values.length && ids.length < BATCH_REPORT_ID_LIMIT; i++) {
+    var v = values[i];
+    if (typeof v === "string" && v.length > 0 && v.length <= 128 && ids.indexOf(v) === -1) ids.push(v);
+  }
+  return ids;
+}
+
+function batchResultIds(result) {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return [];
+  return batchNodeIds([result.id, result.childId, result.childId && result.parentId, result.root && result.root.id].concat(
+    Array.isArray(result.deleted) ? result.deleted.slice(0, BATCH_REPORT_ID_LIMIT) : [],
+    Array.isArray(result.ungrouped) ? result.ungrouped.slice(0, BATCH_REPORT_ID_LIMIT).map(function(n) { return n && n.id; }) : []));
+}
+
+// A successful batch returns the operation results in order. A failure stops
+// later operations and removes what the batch created. Changes to or deletions
+// of existing nodes may remain, including work inside the failing operation.
 handlers.batch = async function(params) {
   var operations = Array.isArray(params) ? params : (params.operations || []);
-  if (!operations.length) throw new Error("No operations provided");
+  if (!Array.isArray(operations) || !operations.length) throw new Error("Pass a non-empty operations array");
   if (operations.length > 50) throw new Error("Max 50 operations per batch");
   var mark = journalFor(params).length;
-  var results = [];
+  var results = [], completed = [];
   for (var i = 0; i < operations.length; i++) {
-    var op = operations[i];
-    var handler = typeof resolveOperationHandler === "function" ? resolveOperationHandler(op.operation) : handlers[op.operation];
+    var op = operations[i] || {};
+    var operation = typeof op.operation === "string" ? op.operation : "";
+    var args = op.params || {};
     try {
+      var handler = typeof resolveOperationHandler === "function" ? resolveOperationHandler(operation) : handlers[operation];
       if (!handler) throw new Error("unknown operation");
-      results.push(await handler(Object.assign({}, op.params || {}, { _taskId: params._taskId })));
+      var result = await handler(Object.assign({}, args, { _taskId: params._taskId }));
+      results.push(result);
+      completed.push({ index: i, operation: operation.slice(0, 128), reportedIds: batchResultIds(result) });
     } catch (e) {
-      var removed = rollbackJournal(params, mark);
-      throw new Error("batch op " + i + " (" + op.operation + ") failed: " + e.message +
-        (removed ? " — removed the " + removed + " node(s) this batch had created" : ""));
+      var removed = 0, rollbackUnconfirmed = false;
+      try { removed = rollbackJournal(params, mark); } catch (_) { rollbackUnconfirmed = true; }
+      var error = new Error("batch op " + i + " (" + operation.slice(0, 128) + ") failed: " + (e && e.message ? e.message : String(e)) +
+        (removed ? " — removed the " + removed + " node(s) this batch had created" : "") +
+        (rollbackUnconfirmed ? " — cleanup could not be confirmed" : "") +
+        ". Existing changes may remain. Inspect the canvas before retrying; don't rerun the whole batch.");
+      var failed = { index: i, operation: operation.slice(0, 128), candidateIds: batchNodeIds(
+        [args.id, args.nodeId, args.targetId, args.parentId, args.childId].concat(
+          Array.isArray(args.ids) ? args.ids.slice(0, BATCH_REPORT_ID_LIMIT) : [],
+          Array.isArray(args.nodeIds) ? args.nodeIds.slice(0, BATCH_REPORT_ID_LIMIT) : [])) };
+      if (e && e.batchOutcome) {
+        // A nested failure can retain writes too; keep useful immediate context,
+        // not a second full copy of the potentially deep report.
+        var nested = e.batchOutcome;
+        failed.nested = {
+          failedIndex: nested.failed.index,
+          failedOperation: nested.failed.operation,
+          reportedIds: batchNodeIds([].concat.apply([], nested.completed.map(function(step) { return step.reportedIds; }))),
+          removedCreatedCount: nested.removedCreatedCount,
+          skippedCount: nested.skippedCount
+        };
+      }
+      error.batchOutcome = {
+        status: "partial_or_unknown",
+        completed: completed,
+        failed: failed,
+        removedCreatedCount: removed,
+        skippedCount: operations.length - i - 1
+      };
+      if (rollbackUnconfirmed) error.batchOutcome.rollbackUnconfirmed = true;
+      throw error;
     }
   }
   return results;
 };
-

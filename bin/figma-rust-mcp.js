@@ -16,6 +16,7 @@ import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline/promises';
 import { configureAgent, detectAgents } from './agent-config.js';
+import { hasManagedProvenance, installManagedFiles, recordManagedProvenance } from './managed-update.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -234,8 +235,13 @@ async function findOrDownloadBinary() {
     const found = fs.readdirSync(extractDir, { recursive: true }).find(f => path.basename(f) === info.binName);
     if (!found) throw new Error(`Binary ${info.binName} not found inside downloaded archive`);
     if (process.platform !== 'win32') fs.chmodSync(path.join(extractDir, found), 0o755);
-    try { fs.renameSync(path.join(extractDir, found), cachedBin); }
-    catch (err) { if (!fs.existsSync(cachedBin)) throw err; } // Windows: another process already published it
+    try {
+      fs.renameSync(path.join(extractDir, found), cachedBin);
+      if (process.platform === 'darwin') {
+        try { recordManagedProvenance(cachedBin, pkgVersion, `${releaseBase}/${info.assetName}`); }
+        catch { /* Package launch still works; the GUI updater stays unavailable. */ }
+      }
+    } catch (err) { if (!fs.existsSync(cachedBin)) throw err; } // Windows: another process already published it
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }
@@ -278,18 +284,33 @@ async function installService(binPath) {
     fs.mkdirSync(logDir, { recursive: true });
 
     const xml = text => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    // Standalone builds or explicit custom executable overrides keep their original path.
+    const info = getPlatformArch();
+    const expectedCachePath = path.join(getCacheDir(pkgVersion), info.binName);
+    const source = `https://github.com/${repoOwner}/${repoName}/releases/download/v${pkgVersion}/${info.assetName}`;
+    const manage = !process.env.FIGMA_RUST_MCP_BIN && hasManagedProvenance(binPath, expectedCachePath, pkgVersion, source);
+    const managed = manage ? installManagedFiles(os.homedir(), binPath, path.join(__dirname, 'managed-update.js')) : null;
+    const serviceBinary = managed?.binary || binPath;
+    const managedEnvironment = managed ? `  <key>EnvironmentVariables</key>
+  <dict>
+    <key>FIGMA_MANAGED_UPDATE_NODE</key>
+    <string>${xml(process.execPath)}</string>
+  </dict>
+` : '';
     const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
   <string>${plistLabel}</string>
+  <key>Program</key>
+  <string>${xml(serviceBinary)}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${xml(binPath)}</string>
+    <string>${xml(serviceBinary)}</string>
     <string>--server</string>
   </array>
-  <key>RunAtLoad</key>
+${managedEnvironment}  <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>

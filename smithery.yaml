@@ -1,10 +1,9 @@
 name: figma-rust-mcp
 display_name: Figma Rust MCP
 description: >
-  Bidirectional Figma Rust MCP bridge — AI draws UI on Figma canvas and reads
-  designs back as structured data. Works with Claude, Cursor, VS Code,
-  Windsurf, Antigravity. No API key needed.
-version: 2.6.0
+  Local Rust MCP for Figma Desktop. Inspect and edit designs. Export HTML, tokens,
+  and assets.
+version: 10.4.0
 author: BuiHung1612
 license: MIT
 repository: https://github.com/BuiHung1612/figma-mcp
@@ -28,13 +27,19 @@ startCommand:
   command: npx
   args:
     - "-y"
-    - "figma-ui-mcp@latest"
+    - "figma-rust-mcp@latest"
 tools:
   - name: figma_status
-    description: Check Figma plugin bridge connection status.
-  - name: figma_write
-    description: Execute JS code to create/modify Figma designs (sandboxed VM).
+    description: Check the connection, list open Figma tabs, and manage task-scoped frame reservations.
   - name: figma_read
-    description: Read design data, screenshots, SVG, variables from Figma.
+    description: Read or search nodes, selection, styles and tokens, and export screenshots and assets.
+  - name: figma_write
+    description: Run sandboxed JavaScript to create or edit a Figma design.
   - name: figma_docs
-    description: Get full API reference for figma_write operations.
+    description: Get the reference for Figma design and write operations.
+  - name: figma_prepare_design
+    description: Prepare a Figma design for implementation with assets, specs, and shared styles.
+  - name: figma_to_code
+    description: Export Figma designs to HTML, scaffold projects, or export design tokens.
+  - name: figma_verify_ui
+    description: Compare extracted Figma design values with an implementation.

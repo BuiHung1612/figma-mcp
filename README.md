@@ -1,61 +1,52 @@
 # figma-rust-mcp
 
-High-performance, bidirectional Model Context Protocol (MCP) server written in **Rust** connecting AI coding assistants directly to **Figma Desktop**.
+A local Rust MCP server and a **Figma Desktop** plugin. Read designs, extract
+tokens and assets, generate HTML, or ask a coding agent to draw and edit on the
+canvas. No Figma API token is required; the plugin works on the file open in
+Figma with your existing permissions.
 
-Enables AI agents (Google Antigravity, Claude Code, Cursor, Windsurf, VS Code, Zed) to **compile Figma designs into production code**, **extract design tokens**, **draw UI directly on canvas**, and **inspect hierarchy, styles, and assets** — with zero external API keys needed.
+The GitHub repository is [`BuiHung1612/figma-mcp`](https://github.com/BuiHung1612/figma-mcp).
+The npm package, executable and MCP server are all named **`figma-rust-mcp`**.
 
----
+## Highlights
 
-## ⚡ Highlights
+- **Read by node ID.** Read hierarchy, text, geometry and styles in pages, with
+  lossless compact output. Search live or opt into a reusable in-memory index.
+- **Export HTML, tokens and assets.** Convert a frame into an HTML page with
+  SVG/PNG assets. Export CSS, Tailwind, TypeScript or DTCG tokens, or scaffold
+  an HTML or React + Tailwind design system.
+- **Write on canvas.** Use `figma_write` for auto-layout, components, variables,
+  and keyed trees. Scripts run in a separate, resource-limited JS worker.
+- **Work across tabs.** Choose the exact `sessionId` and, for separate areas of
+  one file, reserve a frame for each agent.
+- **Check the result.** `figma_verify_ui` compares browser measurements with a
+  Figma node; it does not claim pixel-perfect rendering.
 
-- **Lossless Rust Tree Compression**: Node reads are compact by default: identical style bundles are shared and values every layer carries are stored once, only when the JSON gets smaller. Node IDs, hierarchy, text, geometry and state differences stay inline; `detail: "full"` returns the raw payload.
-- **Pure Rust Native Performance**: Single native binary, no runtime or GC.
-- **Scoped In-Memory Index (`figma_read` search)**: Indexes page roots first and loads frame descendants on demand. Search reports the indexed scope and completeness.
-- **Binary IPC & Chunk Streaming**: Powered by **MessagePack** (`rmp-serde`) and progressive subtree chunking for instant transfers of massive design files.
-- **Revisioned Updates**: Property patches update affected nodes; revision gaps trigger a fresh snapshot.
-- **Instant Design-to-Code (`figma_to_code`)**: Compiles Figma frames into clean, semantic components (**React + Tailwind** and **HTML**).
-- **Design Token Exporter (`figma_to_code` `target: "tokens"`)**: Exports variables and styles to **Tailwind config**, **CSS custom properties** (`:root` & dark mode), **TypeScript consts**, or **W3C DTCG Token Studio JSON**.
-- **Batch Asset Extractor (`figma_prepare_design` `only: "assets"`)**: Extracts SVG icons and raster images directly to project folders (`outputPath`) with auto-generated TypeScript barrel exports (`index.ts`) — zero chat token bloating.
-- **Sandboxed JS Drawing Engine (`figma_write`)**: Powered by **Boa** (pure Rust ECMAScript engine) with built-in asset resolvers and 7 icon packs (*Ionicons, Lucide, Tabler, Bootstrap, Fluent, Phosphor*).
-- **Multi-Tab / Multi-Session Support**: Seamlessly connects to multiple open Figma files simultaneously.
-- **100% Localhost Privacy**: All communication stays strictly on `127.0.0.1:41730`.
-
----
-
-## 🏛️ Architecture & Zero-Touch Connection
+## How it connects
 
 ```text
-┌────────────────────────────────────────────────────────────────────────┐
-│                      Terminal / Background Service                     │
-│                       figma-rust-mcp (Pure Rust Engine)                     │
-│  • MCP Streamable HTTP (/mcp) & legacy SSE (/sse, /message)             │
-│  • Dynamic Runtime Server (/plugin/code.js, /plugin/ui.html)           │
-│  • In-Memory Fast Index (Scoped Lookups & Incremental Diffs)           │
-│  • Design-to-Code Compiler (React/Tailwind, HTML)                    │
-│  • Design Token Transformer (CSS, Tailwind, TypeScript, W3C DTCG)      │
-│  • Sandboxed JS Runtime (Boa ECMAScript Engine)                        │
-│  • Binary MessagePack & Progressive Subtree Chunk Receiver             │
-└───────────────▲────────────────────────────────────────▲───────────────┘
-                │ (ws://127.0.0.1:41730/ws)              │ (http://127.0.0.1:41730/mcp)
-                │ (Dynamic Code Streaming & Hot-Reload)  │ (JSON-RPC 2.0 / Streamable HTTP)
-      ┌─────────┴─────────┐                    ┌─────────┴─────────┐
-      │   Figma Desktop   │                    │ AI Assistant(s)   │
-      │ (Thin Loader)     │                    │ Google Antigravity│
-      │                   │                    │ Cursor / Windsurf │
-      │ • Zero-Touch Sync │                    │ Claude Code / Zed │
-      │ • Live Hot-Reload │                    └───────────────────┘
-      │ • SVG/PNG Render  │
-      └───────────────────┘
+MCP client  -- /mcp, stdio or legacy SSE -->  local Rust server
+Figma Desktop plugin  <-- /ws + runtime HTTP -->  local Rust server
 ```
 
-### 🔌 How the Zero-Touch Connection Works:
-1. **Permanent Thin Loader**: You only import the Figma plugin **once** (`~/.figma-rust-mcp/plugin/manifest.json`). Setup writes a pairing token (`~/.figma-rust-mcp/plugin-token`) into this loader, so web pages cannot pose as the plugin. If the plugin shows **Not paired**, run `npx -y figma-rust-mcp@latest --setup-plugin` and restart the plugin.
-2. **Dynamic Runtime Streaming**: Upon launch, the Thin Loader contacts `http://127.0.0.1:41730/plugin/code.js` to fetch and execute the latest runtime in memory.
-3. **Live WebSocket Hot-Reload**: The plugin connects to `ws://127.0.0.1:41730/ws`. When you upgrade `figma-rust-mcp` or restart the daemon, the plugin automatically detects the new server version and hot-reloads seamlessly — **no need to re-import or restart the plugin in Figma**.
-4. **Auto-Reconnect & Offline Buffer**: If Figma is opened before the Rust service starts, the plugin displays a waiting screen and connects automatically the instant the service is up.
-5. **Port Range & Auto-Switch**: The bridge uses ports `41730–41739`. On start it reuses a running server of the same version, skips any port held by another app or a different figma-rust-mcp version, and starts on the first free port. The plugin scans the same range, so it follows automatically. MCP clients configured by URL point at `41730`; the server prints a warning with the new port if it had to move.
+The thin loader is imported once from
+`~/.figma-rust-mcp/plugin/manifest.json`. Setup pairs it with the local server.
+If you run the plugin before the server, the loader waits. It fetches the versioned
+plugin runtime and reconnects when the server restarts.
 
----
+The bridge binds to loopback. It uses port 41730 by default and tries 41730–41739
+if a port is busy. The plugin follows the available compatible server, but an
+MCP client configured with a fixed URL must use the port shown by the server.
+Restart the background service after replacing the native binary.
+
+### Data and network access
+
+The bridge does not send your Figma file to a hosted service. Design data goes
+to the MCP client when requested and is subject to that client's settings.
+Exports write files to the paths you provide. Installation and updates contact
+npm and GitHub; using the optional icon loader or an image URL can contact the
+asset host. The local plugin pairing token is not authentication for native MCP
+clients. Keep the bridge on loopback; do not expose or port-forward it.
 
 ## 🚀 Quick Start
 
@@ -84,8 +75,8 @@ then lets you select detected agents (`a` for all, or comma-separated numbers)
 and writes each client's MCP config while preserving existing servers. Restart
 or reload those clients afterward. Then import the manifest into Figma once:
 open **Plugins → Development → Import plugin from manifest...**, select
-`~/.figma-rust-mcp/plugin/manifest.json`, and run **Figma Rust MCP Bridge**. Future
-updates are streamed to the plugin automatically.
+`~/.figma-rust-mcp/plugin/manifest.json`, and run **Figma Rust MCP Bridge**. The
+loader refreshes the plugin runtime when it reconnects to a newer bridge.
 
 The runner automatically downloads the precompiled native binary for macOS
 (Apple Silicon or Intel), Linux, or Windows. Use `--configure` as an alias for
@@ -97,7 +88,7 @@ For scripts and direct use, the individual options remain available:
 npx -y figma-rust-mcp@latest --setup-plugin      # install/update plugin
 npx -y figma-rust-mcp@latest --install-service   # plugin + background service
 npx -y figma-rust-mcp@latest --service-status
-npx -y figma-rust-mcp@latest --upgrade
+figma-rust-mcp --upgrade                        # stay on the installed major
 npx -y figma-rust-mcp@latest --alias
 npx -y figma-rust-mcp@latest --uninstall-service
 ```
@@ -105,6 +96,27 @@ npx -y figma-rust-mcp@latest --uninstall-service
 Run `npx -y figma-rust-mcp@latest` to launch the interactive server directly.
 
 ---
+
+### Update from inside Figma (managed macOS service)
+
+With v10.4.0 or later installed by the npm runner as a macOS background service,
+the plugin can show a newer bridge version. Click **Update** to install a
+same-major release. The bridge stages the official native binary, verifies its
+checksum, then restarts its own service. Finish active MCP work before updating. If the
+new bridge does not come up on the expected port, it restores the old binary.
+A successful restart reconnects the plugin and reloads its runtime.
+
+If you installed the background service before v10.4.0, run this once to enable
+managed updates; you do not need to re-import the plugin:
+
+```bash
+npx -y figma-rust-mcp@10.4.0 --install-service
+```
+
+A standalone or source-built bridge, Linux, Windows, and upgrades to a new major
+still require the CLI. Use `npx -y figma-rust-mcp@latest --init` for setup, or
+`figma-rust-mcp --upgrade` to stay on your installed major. This button updates
+the bridge service and its plugin runtime, not a globally installed npm package.
 
 ### Windows background mode
 
@@ -127,16 +139,17 @@ when opening the executable; the server itself does not retain a console window.
 
 ### 2. Build from Source (Optional)
 
-If you prefer building directly with the [Rust toolchain](https://rustup.rs/) (`cargo >= 1.80`):
+Build with the current stable [Rust toolchain](https://rustup.rs/):
 
 ```bash
-git clone https://github.com/BuiHung1612/figma-mcp.git
+git clone https://github.com/BuiHung1612/figma-mcp.git figma-rust-mcp
 cd figma-rust-mcp
-cargo build --release
-./target/release/figma-rust-mcp
+cargo build --locked --release
+./target/release/figma-rust-mcp --setup-plugin
+./target/release/figma-rust-mcp --server
 ```
 
----
+Import and run the loader in Figma Desktop as above.
 
 ### 3. Configure Your MCP Client
 
@@ -196,7 +209,7 @@ Alternatively, configure a stdio subprocess via NPX:
 }
 ```
 
-### 6. Diagnose a stale Figma runtime
+### 4. Diagnose a stale Figma runtime
 
 Check the runtime bundle currently served to Figma Desktop:
 
@@ -204,9 +217,11 @@ Check the runtime bundle currently served to Figma Desktop:
 curl http://127.0.0.1:41730/plugin/version
 ```
 
-The response includes `version` and `runtimeHash`. If the hash changes after an
-upgrade, the dynamic plugin runtime is refreshed automatically. Restart the
-Figma plugin only if the reported hash does not change.
+The response includes `version`, `runtimeHash` and the plugin protocol version.
+If it still reports the old version after an upgrade, check the port and
+restart the daemon that is serving it. If the server is current but Figma shows
+an old runtime or `Not paired`, refresh the loader with `--setup-plugin` and
+restart the plugin.
 
 ---
 
@@ -223,7 +238,7 @@ Bridge connection, connected tabs (`sessionId`), index health, queue length and 
 ### 2. `figma_read`
 Every read, search and export. **`operation`**:
 - **Nodes**: `read_nodes` (canonical flat API), `inspect_node` (one node with CSS, layout, tokens, typography; defaults to the selection), `get_selection`, `get_spec`, `get_page_nodes`, `scan_design`, `get_css`.
-- **Search** (in-memory index): `search_nodes` (`query`, `nodeType`), `search_components`, `search_styles` (`styleType`), `search_variables` (`collection`), `subtree`, `typography` (text/font table with mixed runs), `index_status` (index health, cache hits, tool timings), `refresh` (page roots, or expand `nodeId`; `includeComponents`).
+- **Search and index**: `search_nodes` (`query`, `nodeType`, optional subtree root `nodeId`), `search_components`, `search_styles` (`styleType`), `search_variables` (`collection`), `subtree`, `typography` (text/font table with mixed runs), `index_status`, `refresh`. See [optional background indexing](#optional-background-indexing).
 - **Design system**: `rules` (markdown rule sheet of tokens, text styles and components), `get_styles`, `get_variables`, `get_tokens`, `get_local_components`, `get_component_map`, `get_unmapped_components`.
 - **Export**: `screenshot`, `export_image` (png/jpg, `scale`), `export_svg`. Pass `outputPath` to save to disk instead of returning data.
 
@@ -239,6 +254,13 @@ payload. On one 62-layer production frame read with every field group, the
 response went from 81.5KB to 35.8KB (style sharing alone: 50.3KB); with default
 fields, 19.0KB to 13.4KB. Bytes, not tokens; measure your own files.
 
+Prefer an exact `nodeId` for inspection, verification and repeat calls. A
+name-only lookup is exact and live: it checks the active page first and may
+fall back to other already-loaded pages. It does not load or switch pages. If
+several layers share the name in the searched scope, the reply lists up to
+five candidate IDs with page and path rather than choosing one. Retry using the
+intended `nodeId`. A partial index never establishes that a name is unique.
+
 ### 3. `figma_write`
 Executes JavaScript draw commands inside the sandboxed VM to build or modify designs on the Figma canvas.
 - Supports Auto-layout (`layoutMode`, `itemSpacing`, `padding`), typography, fills, strokes, corner radius, drop shadows, and component creation.
@@ -247,6 +269,18 @@ Executes JavaScript draw commands inside the sandboxed VM to build or modify des
 - Supports Design Tokens: `createVariableCollection`, `createVariable`, `addVariableMode`, `applyVariable`.
 - Supports Prototyping & Reactions: `setReactions`, `getReactions`, `setScrollBehavior`.
 
+A failed script or batch is **not a transaction**. The plugin tries to remove
+nodes created by that attempt, but edits or deletions of existing nodes may
+remain. Failed batches return an error and a `batchOutcome` with completed
+operation indexes and reported IDs, the failed step and candidate IDs, and any
+skipped operations or cleanup that could not be confirmed. Inspect the canvas
+before retrying. You can decide whether to undo the write if it is still the
+latest Figma undo step.
+
+Each write runs in a separate Boa worker with a time and heap limit. If the
+worker cannot start, the server reports the failure rather than running the
+script inside the daemon.
+
 ### 4. `figma_docs`
 Built-in documentation, design rules, layout guidelines and examples for `figma_write`.
 - **`section`**: `"rules"` | `"layout"` | `"api"` | `"tokens"` | `"icons"`
@@ -254,14 +288,13 @@ Built-in documentation, design rules, layout guidelines and examples for `figma_
 ### 5. `figma_prepare_design`
 **Start here for design-to-code.** One call returns a grounding pack: screenshot, every visible text (through expanded instances, with coverage), SVG icons exported to `iconDir` with import statements, matched codebase components and an implementation checklist.
 - **`nodeId`**, **`iconDir`** (default `src/assets/icons`), **`projectDir`** (default `.`), **`detail`**, **`outputPath`**.
-- Path arguments must be absolute when the client connects over HTTP (`/mcp`, `/sse`; what setup configures), because the server cannot see the client's folder. Relative paths and the defaults above resolve against the project only for `--stdio` clients.
+- Use absolute paths for the project and exports. Relative paths resolve on the server, not in the client. This also matters for `--stdio` when it proxies to an existing daemon.
 - **`only: "assets"`**: just export SVG icons (`iconDir`) and raster images (`imageDir`, default `public/images`) with an `index.ts` barrel (`createBarrel`).
 - **`only: "components"`**: just list codebase components (`src/components`, `components`, ...) and match `nodeId` against them.
 
 ### 6. `figma_to_code`
-Compiles a node (or the selection) into component code.
-- **`framework`**: `"react-tailwind"` (default) or `"html"`. The react-shadcn, vue-tailwind, react-native, swiftui and clean-spec outputs were removed.
-- **`outputPath`**, **`componentName`**.
+- **`target: "component"`** (default): generates a complete **HTML** page from `nodeId` or the selection. Single-frame React, SwiftUI and React Native are not supported output modes.
+- **`outputPath`** saves the page. With an absolute `outputPath`, an absolute **`sharedDir`** can hold shared `tokens.css`, `fonts.css` and content-deduplicated SVG/PNG assets reused by multiple pages.
 - **`target: "tokens"`**: export variables and styles. **`format`**: `"css"` (default, `:root` + light/dark modes), `"tailwind"`, `"typescript"`, `"w3c"` (DTCG), `"json"`; **`collection`** / **`mode`** / **`prefix`**; **`outputPath`**.
 - **`target: "project"`**: scaffold a design system — `globals.css` (Tailwind layers + CSS variables), `tailwind.config.ts` and one component per local component / component set in `componentDir`. For React, a component set becomes one component whose props (`size`, `state`, ...) pick the variant, each variant generated from its own node (up to 24); HTML uses the default variant. Existing files and components already in the codebase are skipped unless **`overwrite`**. Options: **`projectDir`**, **`componentDir`** (`src/components/ui`), **`stylesPath`** (`src/styles/globals.css`), **`tailwindConfigPath`** (`tailwind.config.ts`), **`limit`** (30, max 100); frameworks `react-tailwind`, `html`.
 
@@ -287,7 +320,7 @@ a restart with the new binary to load the updated runtime.
 
 ### 7. `figma_verify_ui`
 Compares rendered HTML/React styles against the Figma spec: size, per-side padding, gap, colors, per-corner radius and typography. Returns a match percentage, discrepancies and CSS/Tailwind fixes.
-- **`nodeId`** / **`nodeName`**, **`computedStyles`**, **`url`** / **`selector`**.
+- Call with an exact **`nodeId`** and a **`selector`** to get a browser measurement snippet. Run it on the UI you're checking, then call again with **`computedStyles`** and optional **`rendered`**. The tool does not open the browser itself.
 - Typography: pass a text `nodeId` and browser `computedStyles` (`font-size` in px, numeric `font-weight`, `font-family`). Mixed text accepts `computedStyles.segments`, an ordered array matching the Figma runs. Fractional pixels are preserved.
 
 ### Legacy tool names
@@ -322,95 +355,64 @@ variables, page and selection changes are blocked. A frame cannot be reserved
 twice, including across tabs of the same document. Release it with `figma_status`
 using `task: "end"` and `taskId`; restart tasks after a plugin reload.
 
-Tools on one tab run sequentially, including every awaited operation in a
-`figma_write` call. Different tabs run independently. `npm run test:sessions`
-(Node >=22) checks real WebSocket/HTTP transport with a simulated plugin canvas;
-it does not replace validation in Figma Desktop.
+Canvas operations are queued by each plugin. Tabs of the same document share
+a server-side lock for writes and exports. `npm run test:sessions` (Node 22+)
+checks real local transport with a simulated canvas; it does not replace
+validation in Figma Desktop.
 
-### Startup indexing and v4 migration
+### Optional background indexing
 
-Version 4 requires both server and plugin runtime protocol 3. Update both and
-restart the plugin. Opening the bridge indexes only visible top-level nodes on
-the active page, plus local styles and variables. Selection expands the selected
-frame. Component catalogue discovery is deferred; request it with
-`figma_read({ operation: "refresh", includeComponents: true })`.
+On startup and reconnect the plugin seeds the active page's top-level layers,
+styles and variables. It does **not** scan all sections in the background until
+you choose **Sync index** in the plugin or call `figma_read` with
+`operation: "refresh"`. Opt in when you expect repeated searches in the same
+file. For a one-off Draft, search live or read a known `nodeId`.
 
-Search covers indexed scopes only. Inspect `scope` and `complete` in search
-responses; an empty result does not prove a layer is absent from the file.
-Refresh a specific frame to expand its scope:
+```json
+{"operation":"refresh","nodeId":"123:456","sessionId":"<tab-id>"}
+```
+
+With the current runtime this queues the section containing that node and
+returns immediately. Omit `nodeId` to queue the active page's sections. Watch
+`index_status` for progress. Sections stream in chunks, yield to the UI and wait
+when an MCP operation is queued or running. Property changes update affected
+records; incomplete sections and revision gaps are rescanned. The local component
+catalogue can be read separately with `get_local_components`.
+
+`search_nodes` uses cached hits only for a complete, clean indexed scope.
+Otherwise it searches the live page/subtree. Inspect `pageId`, `cached`,
+`complete` and `coverage`; if the live read fails, cached partial hits are
+flagged `stale`. A capped or incomplete result is not proof a layer is absent
+from the file. A page switch does not preload the whole document.
+
+See the [synthetic benchmark](scripts/bench-index.md) for the harness and
+before/after measurements on generated indexes. Those results measure local
+MCP queries, not Figma canvas traversal, UI frame rate or model latency.
+
+### Node reads and cursors
 
 ```js
-figma_read({ operation: "refresh", nodeId: "123:456", expandInstances: true })
 figma_read({ operation: "read_nodes", nodeId: "123:456",
   fields: ["geometry", "content", "text", "style", "layout", "tokens", "component"],
   limit: 200, expandInstances: true })
-// Continue using the returned cursor; do not repeat or change traversal options.
+// Use the cursor from the reply on the same session.
 figma_read({ operation: "read_nodes", cursor: nextCursor, limit: 200 })
 ```
 
-`read_nodes` returns a flat envelope:
-`{ schemaVersion: 4, pageId, revision, scope, nodes, nextCursor, complete, totalRead, budgetReached }`.
-Identity and topology are always included. Default fields are geometry and
-content; typography, paints, layout, variable/style references and component
-metadata are opt-in. Token fields contain references, not resolved CSS values.
-Page reads default to depth 0; frame reads default to full traversal (maximum
-256 levels). Limit is 1?500 nodes per response; traversal stops at 50,000 visited
-nodes. `complete` describes the requested scope, including its depth and filters.
-Restart from the root if the page or document revision changes between cursor
-requests. Cursors are single-use and at most 16 traversals can remain open.
+`read_nodes` returns `{ schemaVersion: 4, pageId, revision, scope, nodes,
+nextCursor, complete, totalRead, budgetReached }`. Identity and topology are
+always included. The default fields are geometry and content. Page reads
+default to depth 0; frame reads to full traversal (at most 256 levels). Each
+reply can contain 1 to 500 records, with up to 50,000 nodes visited in one read.
+A cursor is single-use and expires when the page or the document revision
+changes. Restart the read with the root ID if it expires.
 
-Instances are opaque by default: `opaque: true` and no descendant traversal.
-Set `expandInstances: true` to read the actual instance children and overrides.
-Hidden nodes require `includeHidden: true`. Expansion and visibility are separate
-options; no master component is substituted for an instance.
-
-Breaking output changes: public `get_design`, `get_design_context` and
-`get_node_detail` aliases now return the same envelope as `read_nodes`.
-`figma_read` `inspect_node`, `subtree` and `typography` also return
-that envelope. Replace nested `children` consumers with `nodes` and parent/child
-IDs. Replace `subtree` `maxNodes` with `limit` and cursor pagination. Internal
-script helpers used for code generation retain their specialized formats.
-
-Canvas traversal reads each child list once, yields after an 8ms slice, and
-streams chunks of up to 500 nodes. Snapshots commit atomically; frame refreshes
-preserve other indexed frames. Revisioned create/delete/property patches
-invalidate affected cached reads, while unrelated nodes remain queryable.
-Structural additions mark coverage incomplete until the scope is reread.
-Revision gaps request resynchronization. Page switches rebuild the shallow
-index without preloading every page. Exact-read caching evicts one least
-recently used entry when its 64-entry capacity is reached.
-
-## 💻 Development & Testing
-
-```bash
-# Run server in debug mode
-cargo run
-
-# Build optimized release binary
-cargo build --release
-
-# Run automated MCP test suite
-./scripts/test-rust-mcp.sh
-
-# Rebuild Figma plugin bundle (if plugin-src/ is modified)
-node scripts/build-plugin.js
-
-# Codegen accuracy: render html output in headless Chrome and compare every
-# layer (size, padding, gap, radius, typography, colors) with the spec
-npm run accuracy                                  # bundled fixture
-npm run accuracy -- path/to/context.json --all    # your own get_design_context dump
-```
-
-`npm run accuracy` needs Chrome (`CHROME_PATH` to override) and network access
-for the Tailwind play CDN and Google Fonts. `--min <percent>` fails below a
-threshold. The bundled checkout fixture currently matches 98.9% of 981 checks;
-remaining misses are sub-pixel text metrics.
-
----
-
-## 📄 License
-
-MIT © [BuiHung1612](https://github.com/BuiHung1612) — Free to use, modify, and distribute. See [LICENSE](LICENSE) for details.
+Instances are opaque by default. Use `expandInstances: true` for actual
+instance children and overrides, and `includeHidden: true` for hidden layers.
+The canonical read aliases `get_design`, `get_design_context` and
+`get_node_detail` on `figma_read` return a flat envelope with `nodes`; they
+do not return the old nested children format. Internal script helpers retain
+their own return shapes.
 
 ### Bounded design specs
 
@@ -421,7 +423,7 @@ Use `figma_read` with `operation: "get_spec"` instead of loading a full frame in
 ```
 
 - `overview` defaults to depth 2, returning section IDs for discovery. It does **not** claim deep text coverage.
-- `outline` reads the whole subtree (all pages) and returns one line per layer instead of records: text with font/size/weight/line height/color, auto-layout gap and padding, fills, borders, radius, effects, plus the **variable and text-style names** bound to each value (library ones included). Vectors are pruned, icons and device chrome (status bar, keyboard) become one line, and any block repeated elsewhere is reduced to its head line and its copy. On real mobile screens this is 2–6k characters where `spec` returns 50k+. `outputPath` saves the outline text.
+- `outline` reads the requested subtree across cursor pages and returns one line per layer instead of records: text with font/size/weight/line height/color, auto-layout gap and padding, fills, borders, radius, effects, plus the **variable and text-style names** bound to each value (library ones included). Vectors are pruned, icons and device chrome (status bar, keyboard) become one line, and any block repeated elsewhere is reduced to its head line and its copy. On real mobile screens this is 2–6k characters where `spec` returns 50k+. `outputPath` saves the outline text.
 
   ```
   FRAME 'search container' 402x391 col gap12(space-12) pad12,16,16,16 bg #ffffff(Background/Neutral/White) r20,20,0,0
@@ -432,10 +434,50 @@ Use `figma_read` with `operation: "get_spec"` instead of loading a full frame in
 - **Variable modes:** a token can differ per mode (`radius-8`: Website 8, Mobile 6). The outline prints the value of the node's own mode (`r6(radius-8)`) and a `# MODES` line lists tokens resolved in a non-default mode; `get_variables` adds `resolvedTokensByMode`.
 - Read each section with `mode: "spec"`; `mode: "detail"` reads one node at depth 0. `fields` can select geometry/layout or content/text independently.
 - `maxBytes` defaults to 24000 raw node bytes per page. Continue `nextCursor` with the same `sessionId`, mode and optional byte budget. No records are dropped. A single large node, response metadata and resolved component references can exceed this target.
-- Exact repeated style bundles use `_compression.styles`; repeated node properties use `templates`. Decode template references first, then style references. Identity, topology, copy, geometry, variants and mixed text remain reconstructable. This is property sharing, not heuristic merging of visually similar subtrees.
+- Compact node payloads can share repeated style bundles and defaults through `_compression`. The outline is a separate, intentionally compact text view; use `spec` or `detail: "full"` for exact records.
 - `coverage.subtreeComplete` distinguishes a complete deep read from exhausted pagination at a shallow depth. Counts describe the returned page, not unread descendants.
 - Pass `outputPath` on a fresh request to save **all pages of the requested scope** as raw JSON and return only coverage/path. A shallow overview export remains shallow. Raw data is also available through the existing session cache and node-ID reads.
 - `read_nodes` accepts `names: true` to add a `names` map from every variable and style id in the page to its name.
-- Existing `read_nodes` remains raw by default; `detail: "compact"` enables lossless shared-style compression. It also accepts `maxBytes`.
+- Like other node reads, `read_nodes` accepts `detail: "full"` to bypass compact encoding and `maxBytes` to bound a page's node records.
 
 `figma_prepare_design` now follows expanded instance pagination for text and reports separate text/asset coverage. Default compact output omits the redundant `colorPalette`; use `detail: "full"` to retain it. Pass `outputPath` to save the grounding pack plus raw design records outside context. Asset export caps and failures are reported; exported icons do not imply all assets were inspected.
+
+## 💻 Development & Testing
+
+```bash
+# Run server in debug mode
+cargo run
+
+# Build optimized release binary
+cargo build --release
+
+# Run regression tests with Node.js 22+
+npm ci
+npm run test:plugin
+cargo test --locked
+npm run test:sessions
+
+# Rebuild Figma plugin bundle (if plugin-src/ is modified)
+node scripts/build-plugin.js
+
+# Codegen fidelity: compare generated HTML's rendered layout and styles with the spec
+npm run accuracy                                  # bundled fixture
+npm run accuracy -- path/to/context.json --all    # your own get_design_context dump
+npm run test:fidelity                             # the same regression gate CI runs
+```
+
+The benchmark needs Node.js 22+ and headless Chrome (`CHROME_PATH` to override).
+After dependencies are installed it needs no network: the generated page uses
+locally compiled, locked Tailwind CSS and pinned Lato Latin fonts for the test.
+It reports **layer coverage** (visible node IDs found, excluding hidden/mask
+subtrees and layers without IDs) separately from matched **layout/style checks**.
+Custom fonts fall back to Lato and their text box sizes are not scored; this is
+not screenshot pixel comparison. CI requires 100% coverage and at least 98% of
+measured layout/style checks on the bundled fixture. For custom dumps, use
+`--min <percent>` and `--min-coverage <percent>` to set the two thresholds.
+
+---
+
+## 📄 License
+
+MIT © [BuiHung1612](https://github.com/BuiHung1612) — Free to use, modify, and distribute. See [LICENSE](LICENSE) for details.

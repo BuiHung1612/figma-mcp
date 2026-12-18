@@ -3,6 +3,7 @@ pub mod index;
 pub mod proxy;
 pub mod server;
 pub mod session;
+mod updater;
 
 use serde_json::Value;
 use std::net::SocketAddr;
@@ -233,6 +234,7 @@ async fn bind_bridge_server(port: u16) -> Result<BridgeState, String> {
             state.inner.lock().await.tool_timings = server::load_usage();
         }
     }
+    updater::restore_restart_gate(&state).await;
     let app = http::create_router(state.clone());
     let expiry = state.clone();
     tokio::spawn(async move {

@@ -280,6 +280,31 @@ test('build rejects wrong release tags and checked-in bundle matches source', ()
   assert.match(rejected.stderr, /does not match build version/);
 });
 
+test('public registry install names match the npm package and MCP server', () => {
+  const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
+  const glama = JSON.parse(readFileSync('glama.json', 'utf8'));
+  const registry = JSON.parse(readFileSync('server.json', 'utf8'));
+  const smithery = readFileSync('smithery.yaml', 'utf8');
+  const readme = readFileSync('README.md', 'utf8');
+  assert.equal(glama.name, pkg.name);
+  assert.equal(registry.name, pkg.mcpName);
+  assert.deepEqual(Object.keys(pkg.bin), [pkg.name]);
+  assert.equal(registry.packages[0].identifier, pkg.name);
+  assert.equal(glama.installation.npm, `npx -y ${pkg.name}@latest`);
+  assert.deepEqual(Object.keys(glama.installation.config.mcpServers), [pkg.name]);
+  assert.deepEqual(glama.installation.config.mcpServers[pkg.name], {
+    command: 'npx', args: ['-y', `${pkg.name}@latest`],
+  });
+  assert.equal(smithery.match(/^name: (.+)$/m)?.[1], pkg.name);
+  assert.ok(smithery.includes(`- "${pkg.name}@latest"`));
+  assert.deepEqual(
+    [...smithery.matchAll(/^  - name: (figma_\w+)$/gm)].map(match => match[1]),
+    glama.tools.map(tool => tool.name),
+  );
+  const source = new URL(pkg.repository.url);
+  assert.ok(readme.includes(`git clone https://${source.host}${source.pathname} ${pkg.name}\ncd ${pkg.name}\n`));
+});
+
 test('setup command prints scriptable choices when no terminal is attached', () => {
   const result = spawnSync(process.execPath, ['bin/figma-rust-mcp.js', '--init'], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
@@ -662,7 +687,7 @@ test('a runtime hash change hot-reloads once, not on every later server-hello', 
     uiDisposed: false, ws: null, wsConnected: false, sessionId: 'tab-a', fileName: 'File', documentId: 'doc', BRIDGE: 'http://localhost:41730', TOKEN_QS: 'token=test',
     WebSocket: Socket, setInterval: () => 1, clearInterval: () => {}, setTimeout: () => { reloads++; return 1; }, clearTimeout: () => {},
     sendRuntimeCapabilities: () => {}, consecutiveErrors: 0, everConnected: false, retryTimer: null, polling: true,
-    setStatus: () => {}, log: () => {}, currentPort: 41730, READ_OPS: [], updateRuntimeVersion: () => {},
+    setStatus: () => {}, onUpdateBridgeConnected: () => {}, log: () => {}, currentPort: 41730, READ_OPS: [], updateRuntimeVersion: () => {},
     activeIndexScan: null, startLongPoll: () => {}, dispatchToMain: () => {}, window: {},
   });
   vm.runInContext(source, r);
@@ -687,7 +712,7 @@ test('old UI socket callbacks cannot clear or dispatch through a replacement soc
     uiDisposed: false, ws: null, wsConnected: false, sessionId: null, fileName: 'File', documentId: 'doc', BRIDGE: 'http://localhost:41730', TOKEN_QS: 'token=test',
     WebSocket: Socket, setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},
     sendRuntimeCapabilities: () => {}, consecutiveErrors: 0, everConnected: false, retryTimer: null, polling: true,
-    setStatus: () => {}, log: () => {}, currentPort: 41730, READ_OPS: [],
+    setStatus: () => {}, onUpdateBridgeConnected: () => {}, log: () => {}, currentPort: 41730, READ_OPS: [],
     activeIndexScan: null, startLongPoll: () => assert.fail('stale socket started poll'), dispatchToMain: req => dispatched.push(req),
   });
   vm.runInContext(source, r);

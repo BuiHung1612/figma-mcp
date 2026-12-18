@@ -345,7 +345,10 @@ function stringifyForBridge(data) {
 var bridgeReplies = new Map();
 var bridgeReplyChars = 0;
 var BRIDGE_REPLY_CACHE_CHARS = 8 * 1024 * 1024;
-function replySize(reply) { return typeof reply.dataJson === "string" ? reply.dataJson.length : 0; }
+function replySize(reply) {
+  return (typeof reply.dataJson === "string" ? reply.dataJson.length : 0) +
+    (typeof reply.error === "string" ? reply.error.length : 0);
+}
 function sendBridgeReply(reply) {
   reply.sessionId = currentSessionId;
   // Large replies (base64 screenshots, big trees) are not cached; a replay of those re-runs the request.
@@ -516,6 +519,18 @@ async function handlePluginRequest(request) {
   } catch (err) {
     var durationMs = Date.now() - startTime;
     var errMsg = "[dispatch:" + operation + "] " + (err && err.message ? err.message : String(err));
+    // Preserve the bridge failure status and text-only compatibility with older daemons.
+    if (err && err.batchOutcome) {
+      var outcomeJson = stringifyForBridge(err.batchOutcome);
+      // Bound nested reports so a replay can retain the error, not rerun a write.
+      if (outcomeJson.length > 160 * 1024) {
+        var outcome = Object.assign({}, err.batchOutcome, { truncated: true });
+        outcome.failed = Object.assign({}, outcome.failed);
+        delete outcome.failed.nested;
+        outcomeJson = stringifyForBridge(outcome);
+      }
+      errMsg = errMsg.slice(0, 64 * 1024) + "\nBatch outcome: " + outcomeJson;
+    }
     sendBridgeReply({ id: id, operation: operation, success: false, error: errMsg, durationMs: durationMs });
   }
  }
