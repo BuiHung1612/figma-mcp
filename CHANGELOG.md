@@ -3,12 +3,13 @@
 ## [Unreleased]
 
 
-## [10.4.0] — 2026-12-18
+## [10.4.1] — 2026-12-18
 
 ### Added
 - Managed macOS installations now show same-major bridge updates in the Figma plugin. An explicit click stages and verifies the official binary, restarts only the bridge's service, and restores the previous binary if the new one fails its health check. Other installation modes keep the command-line update path.
 
 ### Fixed
+- The Windows plugin CI now checks documentation independently of Git checkout line endings. The v10.4.0 tag did not publish; its changes are included here.
 - Name-only Figma reads and verification no longer select an arbitrary duplicate from the index. The bridge returns candidate IDs, pages and paths; choose an explicit `nodeId` for reliable repeat reads.
 - A failed write batch now reports completed operations, candidate IDs, the failed operation and what was skipped. Edits to existing nodes can remain; inspect the canvas before retrying.
 - Production write scripts no longer run in the daemon if their isolated worker cannot start.

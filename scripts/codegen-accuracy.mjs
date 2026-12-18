@@ -1,10 +1,11 @@
 // Compares generated HTML's computed layout/style with a get_design_context fixture.
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
 const require = createRequire(import.meta.url);
@@ -154,24 +155,67 @@ function prepareDocument(html, dir) {
   return html.replace('<head>', `<head>${csp}`).replace(tailwindScript, () => `<style>${fonts}\n${css}</style>`);
 }
 
+const validPort = raw => {
+  if (!/^\d{1,5}$/.test(raw ?? '')) return null;
+  const port = Number(raw);
+  return port > 0 && port <= 65535 ? port : null;
+};
+
+export async function waitForChromePort(profile, status, timeout = 30_000) {
+  const deadline = performance.now() + timeout;
+  while (true) {
+    if (status.error) throw status.error;
+    if (status.exit) throw new Error(`Chrome exited (${status.exit})`);
+    // Chromium writes this file even if its DevTools banner is missing on stderr.
+    let activePort;
+    try {
+      activePort = await readFile(join(profile, 'DevToolsActivePort'), 'utf8');
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+    if (status.error) throw status.error;
+    if (status.exit) throw new Error(`Chrome exited (${status.exit})`);
+    // Wait for both lines to avoid accepting a port read mid-write.
+    const [port, path] = activePort?.split(/\r?\n/) ?? [];
+    if (path?.startsWith('/devtools/browser/') && validPort(port)) return validPort(port);
+    const banner = /DevTools listening on ws:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)\//.exec(status.log);
+    if (validPort(banner?.[1])) return validPort(banner[1]);
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw new Error(`Timed out waiting for headless Chrome after ${timeout} ms`);
+    await delay(Math.min(100, remaining));
+  }
+}
+
 function launchChrome(profile) {
-  const chrome = spawn(chromePath, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
+  const chrome = spawn(chromePath, ['--headless=new', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', `--user-data-dir=${profile}`,
     '--disable-background-networking', '--disable-component-update', '--disable-sync', '--no-first-run',
     '--hide-scrollbars', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
   // Register before waiting for DevTools; even startup failure must await process close.
   const closed = new Promise(resolve => chrome.once('close', resolve));
-  const port = new Promise((resolve, reject) => {
-    let log = '';
-    const timer = setTimeout(() => reject(new Error('Timed out waiting for headless Chrome')), 15_000);
-    chrome.once('error', err => { clearTimeout(timer); reject(err); });
-    chrome.once('exit', code => { clearTimeout(timer); reject(new Error(`Chrome exited (${code}): ${log.slice(-500)}`)); });
-    chrome.stderr.on('data', b => {
-      log = (log + b).slice(-2000);
-      const m = /DevTools listening on ws:\/\/[^:]+:(\d+)/.exec(log);
-      if (m) { clearTimeout(timer); resolve(m[1]); }
-    });
-  });
-  return { chrome, closed, port };
+  const status = { log: '', exit: null, error: null };
+  chrome.once('error', err => { status.error = err; });
+  chrome.once('exit', (code, signal) => { status.exit = signal ?? String(code); });
+  chrome.stderr.on('data', b => { status.log = (status.log + b).slice(-4000); });
+  return { chrome, closed, status };
+}
+
+async function connectChrome(dir) {
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const profile = mkdtempSync(join(dir, 'chrome-'));
+    const session = launchChrome(profile);
+    try {
+      const page = await cdpPage(await waitForChromePort(profile, session.status));
+      return { session, page };
+    } catch (err) {
+      const cleanupError = await stopChrome(session).then(() => null, error => error);
+      const log = session.status.log.trim() || '(no stderr)';
+      const diagnostic = `Chrome startup attempt ${attempt}/2 (${chromePath}): ${err.message}\n${log}`;
+      if (cleanupError) throw new Error(`${diagnostic}\nStartup cleanup also failed: ${cleanupError.message}`, { cause: err });
+      // A broken binary/path/permission does not improve on retry.
+      if (attempt === 2 || session.status.error) throw new Error(diagnostic, { cause: err });
+      console.warn(`${diagnostic}\nRetrying with a fresh temporary browser profile.`);
+    }
+  }
 }
 
 async function cdpPage(port) {
@@ -274,8 +318,7 @@ async function main() {
   const dir = mkdtempSync(join(tmpdir(), 'codegen-accuracy-'));
   let session, page, benchmarkError, failed = false;
   try {
-    session = launchChrome(join(dir, 'chrome'));
-    page = await cdpPage(await session.port);
+    ({ session, page } = await connectChrome(dir));
     const { product } = await page.send('Browser.getVersion');
     console.log(`Renderer: ${product} (${process.platform}/${process.arch})`);
     for (const file of files) {

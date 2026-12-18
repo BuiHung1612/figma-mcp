@@ -1,6 +1,6 @@
 # Figma Rust MCP roadmap
 
-Current release: **v10.4.0**. See the [changelog](CHANGELOG.md) for shipped
+Current release: **v10.4.1**. See the [changelog](CHANGELOG.md) for shipped
 changes and the [README](README.md) for current tools and setup.
 
 ## Next to validate

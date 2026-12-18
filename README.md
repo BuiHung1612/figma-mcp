@@ -110,7 +110,7 @@ If you installed the background service before v10.4.0, run this once to enable
 managed updates; you do not need to re-import the plugin:
 
 ```bash
-npx -y figma-rust-mcp@10.4.0 --install-service
+npx -y figma-rust-mcp@10.4.1 --install-service
 ```
 
 A standalone or source-built bridge, Linux, Windows, and upgrades to a new major

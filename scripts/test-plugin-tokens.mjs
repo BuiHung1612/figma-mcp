@@ -285,7 +285,7 @@ test('public registry install names match the npm package and MCP server', () =>
   const glama = JSON.parse(readFileSync('glama.json', 'utf8'));
   const registry = JSON.parse(readFileSync('server.json', 'utf8'));
   const smithery = readFileSync('smithery.yaml', 'utf8');
-  const readme = readFileSync('README.md', 'utf8');
+  const readme = readFileSync('README.md', 'utf8').replace(/\r\n/g, '\n');
   assert.equal(glama.name, pkg.name);
   assert.equal(registry.name, pkg.mcpName);
   assert.deepEqual(Object.keys(pkg.bin), [pkg.name]);
