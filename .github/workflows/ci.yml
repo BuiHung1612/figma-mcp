@@ -58,3 +58,15 @@ jobs:
 
       - name: Test MCP JSON-RPC
         run: ./scripts/test-rust-mcp.sh
+
+
+  windows-plugin:
+    name: Windows plugin tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: npm ci
+      - run: npm run test:plugin
