@@ -3,6 +3,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import zlib from 'node:zlib';
+import { loadPlugin } from './helpers/plugin-vm.mjs';
 
 let seq = 0;
 const CONTAINERS = ['FRAME', 'PAGE', 'INSTANCE', 'COMPONENT', 'COMPONENT_SET'];
@@ -37,6 +39,7 @@ function node(type, props = {}) {
   return n;
 }
 
+const SOLID = () => ({ type: 'SOLID', color: { r: 0, g: 0, b: 0 } });
 const FONTS = [['Inter', 'Regular'], ['Inter', 'Semi Bold'], ['Avenir Next', 'Regular'], ['Avenir Next', 'Demi Bold']];
 function runtime(page) {
   page.selection = [];
@@ -51,11 +54,26 @@ function runtime(page) {
     commitUndo() { figma.commits = (figma.commits || 0) + 1; },
     createFrame: () => page.appendChild(node('FRAME')) || page.children.at(-1),
     createText: () => { const t = node('TEXT'); page.appendChild(t); return t; },
+    createVector: () => {
+      const v = node('VECTOR'); let paths = [];
+      // Like Figma: assigning paths sets the size to the path's own bounds (24×12 here).
+      Object.defineProperty(v, 'vectorPaths', { get: () => paths, set: p => { paths = p; v.width = 24; v.height = 12; } });
+      page.appendChild(v); return v;
+    },
+    createNodeFromSvg: () => { const f = node('FRAME', { children: [node('VECTOR', { fills: [SOLID()] }), node('VECTOR', { strokes: [SOLID()] })] }); page.appendChild(f); return f; },
+    variables: {
+      list: [], listed: 0,
+      getLocalVariablesAsync: async () => { figma.variables.listed++; return [...figma.variables.list]; },
+      getVariableByIdAsync: async id => figma.variables.list.find(v => v.id === id) || null,
+      getLocalVariableCollectionsAsync: async () => figma.variables.collections || [],
+      setBoundVariableForPaint: (paint, field, variable) => ({ ...paint, boundVariables: { [field]: { id: variable.id } } }),
+    },
+    styles: [], getLocalTextStylesAsync: async () => figma.styles, getStyleByIdAsync: async id => figma.styles.find(s => s.id === id),
     createRectangle: () => { const r = node('RECTANGLE'); page.appendChild(r); return r; },
   };
   // handlers-write.js declares `const handlers`, so read it back from the context.
-  const context = vm.createContext({ figma, console, setTimeout, clearTimeout, Map, Set });
-  for (const file of ['utils', 'paint-and-effects', 'handlers-write', 'handlers-write-ops', 'node-reader']) {
+  const context = vm.createContext({ figma, console, setTimeout, clearTimeout, Map, Set, invalidateStyleNameMap() {} });
+  for (const file of ['utils', 'svg-path-helpers', 'paint-and-effects', 'token-helpers', 'handlers-write', 'handlers-tokens', 'handlers-write-ops', 'node-reader']) {
     vm.runInContext(readFileSync(`plugin-src/${file}.js`, 'utf8'), context, { filename: file });
   }
   return { figma, page, handlers: vm.runInContext('handlers', context) };
@@ -254,4 +272,140 @@ test('query deep lists descendants and empty cursors start a new read', async ()
   assert.equal((await r.handlers.query({ deep: true })).length, 2);
   const read = await r.handlers.read_nodes({ id: frame.id, cursor: '' });
   assert.equal(read.nodes[0].id, frame.id);
+});
+
+test('query says when hits were left out and returns text, colour and component', async () => {
+  const main = node('COMPONENT', { name: 'btn' });
+  const inst = node('INSTANCE', { mainComponent: main });
+  const text = node('TEXT', { characters: 'Xin chào', fills: [SOLID()] });
+  const r = runtime(node('PAGE', { children: [text, inst, node('TEXT', { characters: 'x'.repeat(400) }), node('TEXT')] }));
+  const cut = await r.handlers.query({ type: 'TEXT', limit: 2, envelope: true });
+  assert.deepEqual([cut.nodes.length, cut.truncated, cut.limit], [2, true, 2]);
+  assert.deepEqual([cut.nodes[0].content, cut.nodes[0].fill.toLowerCase(), cut.nodes[1].content.length], ['Xin chào', '#000000', 301]);
+  const all = await r.handlers.query({ type: 'TEXT', envelope: true });
+  assert.deepEqual([all.nodes.length, all.truncated, all.total], [3, false, 3]);
+  assert.equal((await r.handlers.query({ type: 'INSTANCE' }))[0].component.name, 'btn');
+});
+
+test('create applies fills, and a path without a size keeps its own', async () => {
+  const r = runtime(node('PAGE'));
+  await r.handlers.create({ type: 'FRAME', fills: ['#ff0000', { type: 'LINEAR_GRADIENT', stops: [{ pos: 0, color: '#000000' }, { pos: 1, color: '#ffffff' }] }] });
+  assert.deepEqual([...r.page.children[0].fills].map(f => f.type), ['SOLID', 'GRADIENT_LINEAR']);
+  await r.handlers.create({ type: 'VECTOR', d: 'M 0 0 L 24 12' });
+  await r.handlers.create({ type: 'VECTOR', d: 'M 0 0 L 24 12', width: 48 });
+  assert.deepEqual(r.page.children.slice(1).map(v => [v.width, v.height]), [[24, 12], [48, 12]]);
+  await assert.rejects(r.handlers.create({ type: 'SVG', svg: '<svg/>', fills: ['#fff'] }), /takes fill, not fills/);
+});
+
+test('render and modify bind variables and text styles by name with one list lookup', async () => {
+  const r = runtime(node('PAGE'));
+  r.figma.variables.list = [{ id: 'VariableID:1', name: 'ink', resolvedType: 'COLOR' }, { id: 'VariableID:2', name: 'r-md', resolvedType: 'FLOAT' }];
+  r.figma.styles = [{ id: 'S:1', name: 'title', fontName: { family: 'Inter', style: 'Regular' } }];
+  const createFrame = r.figma.createFrame;
+  r.figma.createFrame = () => Object.assign(createFrame(), { bound: {}, topLeftRadius: 0, topRightRadius: 0, bottomLeftRadius: 0, bottomRightRadius: 0,
+    setBoundVariable(field, v) { this.bound[field] = v.id; } });
+  await r.handlers.render({ tree: { type: 'FRAME', fillVariable: 'ink', strokeVariable: 'ink', strokeWeight: 2, variables: { cornerRadius: 'r-md' }, children: [
+    { type: 'TEXT', content: 'a', textStyle: 'title', fillVariable: 'ink' }, { type: 'SVG', svg: '<svg/>', fillVariable: 'VariableID:1' }] } });
+  const frame = r.page.children[0], [text, icon] = frame.children;
+  assert.equal(frame.fills[0].boundVariables.color.id, 'VariableID:1');
+  assert.deepEqual([frame.strokes[0].boundVariables.color.id, frame.strokeWeight], ['VariableID:1', 2]);
+  assert.deepEqual(Object.keys(frame.bound), ['topLeftRadius', 'topRightRadius', 'bottomLeftRadius', 'bottomRightRadius']);
+  assert.deepEqual([text.textStyleId, text.fills[0].boundVariables.color.id], ['S:1', 'VariableID:1']);
+  assert.ok(icon.children[0].fills[0].boundVariables && icon.children[1].strokes[0].boundVariables && !icon.children[1].fills.length);
+  assert.equal(r.figma.variables.listed, 1);
+  // A variable made after the list was read is still found; an unknown one changes nothing.
+  r.figma.variables.list.push({ id: 'VariableID:3', name: 'late', resolvedType: 'COLOR' });
+  await r.handlers.modify({ id: text.id, fillVariable: 'late' });
+  assert.equal(text.fills[0].boundVariables.color.id, 'VariableID:3');
+  await assert.rejects(r.handlers.modify({ id: text.id, opacity: 0.5, fillVariable: 'nope' }), /Variable not found: nope/);
+  assert.equal(text.opacity, 1);
+});
+
+test('setupDesignTokens reports mode problems instead of overwriting the default mode', async () => {
+  const r = runtime(node('PAGE'));
+  const values = {};
+  const collection = { id: 'C:1', name: 'T', variableIds: ['VariableID:1'], modes: [{ modeId: 'm1', name: 'Light' }],
+    renameMode() {}, addMode() { throw new Error('Limited to 1 modes only'); } };
+  r.figma.variables.collections = [collection];
+  r.figma.variables.list = [{ id: 'VariableID:1', name: 'bg', resolvedType: 'COLOR', setValueForMode: (m, v) => { values[m] = v; } }];
+  await assert.rejects(r.handlers.setupDesignTokens({ collectionName: 'T', colors: { bg: { Light: '#fff', Drak: '#000' } } }), /unknown mode "Drak". Modes: Light/);
+  await assert.rejects(r.handlers.setupDesignTokens({ collectionName: 'T', modes: ['Light', 'Dark'], colors: { bg: { Light: '#fff', Dark: '#000' } } }), /Limited to 1 modes only/);
+  assert.deepEqual(values, {});
+  await r.handlers.setupDesignTokens({ collectionName: 'T', colors: { bg: { Light: '#ffffff' } } });
+  assert.equal(values.m1.r, 1);
+});
+
+test('prototype reactions and scroll behaviour are written to the node', async () => {
+  const target = node('FRAME'), btn = node('FRAME', { reactions: [], overflowDirection: 'NONE' });
+  btn.setReactionsAsync = async list => { btn.reactions = list; };
+  const r = runtime(node('PAGE', { children: [btn, target] }));
+  const trigger = { type: 'ON_CLICK' };
+  await r.handlers.setReactions({ id: btn.id, reactions: [{ trigger, actions: [{ type: 'NAVIGATE', destinationId: target.id }, { type: 'BACK' }] }] });
+  const [go, back] = (await r.handlers.getReactions({ id: btn.id })).reactions[0].actions;
+  assert.deepEqual([go.type, go.navigation, go.destinationId, go.transition, back.type], ['NODE', 'NAVIGATE', target.id, null, 'BACK']);
+  await assert.rejects(r.handlers.setReactions({ id: btn.id, reactions: [{ trigger, actions: [{ type: 'NAVIGATE', destinationId: '0:404' }] }] }), /destinationId not found/);
+  await r.handlers.removeReactions({ id: btn.id });
+  assert.equal(btn.reactions.length, 0);
+  await r.handlers.setScrollBehavior({ id: btn.id, overflowDirection: 'VERTICAL', clipsContent: true });
+  assert.deepEqual([btn.overflowDirection, btn.clipsContent], ['VERTICAL', true]);
+});
+
+test('a long render lets the UI run between nodes', async () => {
+  const r = runtime(node('PAGE'));
+  const createFrame = r.figma.createFrame;
+  r.figma.createFrame = () => { const end = Date.now() + 5; while (Date.now() < end); return createFrame(); };
+  let ticks = 0;
+  const timer = setInterval(() => ticks++, 1);
+  await r.handlers.render({ tree: { type: 'FRAME', children: Array.from({ length: 12 }, () => ({ type: 'FRAME' })) } });
+  clearInterval(timer);
+  assert.ok(ticks >= 3, `UI ran ${ticks} times`);
+});
+
+test('every sandbox operation has a plugin handler', () => {
+  const ops = readFileSync('src/executor/mod.rs', 'utf8').match(/const OPS = \{([\s\S]*?)\};/)[1];
+  const names = [...ops.matchAll(/: "(\w+)"/g)].map(m => m[1]);
+  const p = loadPlugin();
+  assert.ok(names.length > 60);
+  assert.deepEqual(names.filter(name => !p.run(`resolveOperationHandler(${JSON.stringify(name)})`)), []);
+});
+
+test('an export moves the canvas only when the image comes out blank', async () => {
+  const raw = Buffer.alloc(100 * 401);
+  const blank = zlib.deflateSync(Buffer.alloc(1000 * 4001, 255), { level: 1 });
+  for (let i = 0; i < raw.length; i++) raw[i] = (i * 7919 >> 3) % 251;
+  const drawn = zlib.deflateSync(raw);
+  const shot = async results => {
+    const frame = { id: '1:1', name: 'F', type: 'FRAME', width: 100, height: 100, children: [], exportAsync: async () => new Uint8Array(results.shift()) };
+    let moves = 0;
+    const p = loadPlugin({ page: { children: [frame] }, extraFigma: { viewport: { center: { x: 1, y: 2 }, zoom: 1, scrollAndZoomIntoView() { moves++; } } } });
+    const out = await p.handlers.export_image({ id: '1:1' });
+    return [moves, out.sizeBytes, results.length];
+  };
+  assert.deepEqual(await shot([drawn]), [0, drawn.length, 0]);
+  assert.deepEqual(await shot([blank, drawn]), [1, drawn.length, 0]);
+});
+
+test('minimizing resizes the window, tells the UI and survives a reload', async () => {
+  const store = {}, sizes = [];
+  const clientStorage = { getAsync: async k => store[k], setAsync: async (k, v) => { store[k] = v; } };
+  const open = () => { const p = loadPlugin({ extraFigma: { clientStorage } }); p.figma.ui.resize = (w, h) => sizes.push([w, h]); return p; };
+  const p = open();
+  await p.send({ type: 'set-collapsed', collapsed: true });
+  assert.deepEqual(sizes.at(-1), [220, 40]);
+  assert.equal(p.posted.filter(m => m.type === 'window-state').at(-1).collapsed, true);
+  const reopened = open();
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(sizes.at(-1), [220, 40]);
+  await reopened.send({ type: 'set-collapsed', collapsed: false });
+  assert.deepEqual(sizes.at(-1), [340, 480]);
+});
+
+test('sliced work continues while Figma stalls timers in a hidden window', async () => {
+  const children = Array.from({ length: 40 }, (_, i) => ({ id: `2:${i}`, type: 'FRAME', children: [], get name() { const end = Date.now() + 2; while (Date.now() < end); return 'n'; } }));
+  const p = loadPlugin({ page: { children } });
+  await new Promise(resolve => setTimeout(resolve, 5));
+  p.run('setTimeout = function() { return 0; }');
+  p.figma.ui.postMessage = m => { if (m.type === 'yield') setImmediate(() => p.send({ type: 'yield-echo', id: m.id })); };
+  assert.equal((await p.handlers.query({ type: 'FRAME', name: 'n' })).length, 40);
+  assert.equal(p.run('yieldWaiters.size'), 0);
 });

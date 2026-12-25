@@ -188,16 +188,16 @@ Applies to: buttons, tab bar items, icon+label rows — any container where Inte
 
 ---
 
-### BUG-04 — VECTOR bounding box ignores width/height
+### BUG-04 — VECTOR width/height stretch the path's bounding box
 
-Figma recalculates VECTOR dimensions from actual path geometry. Explicit `width`/`height` are ignored — the node gets the path's bounding box instead.
+Figma sizes a VECTOR from its path geometry. Without `width`/`height` the node keeps that size; with them, the bounding box is stretched to fit, which distorts a partial arc.
 
 **Do NOT use VECTOR for circular arcs.** Use ELLIPSE + arcData:
 ```js
-// ❌ VECTOR arc — width/height ignored, misaligns with sibling ELLIPSE
+// ❌ VECTOR arc — distorted, misaligns with sibling ELLIPSE
 await figma.create({ type: "VECTOR", x:20, y:20, width:130, height:130,
   d: "M 65 7 A 58 58 0 1 1 12.4 107.4", stroke: "#428DE7", strokeWeight: 14 });
-// → actual node: width=95, height=114 (path bounding box, not 130×130)
+// → the arc's own 95×114 box is stretched to 130×130
 
 // ✅ ELLIPSE + arcData — always respects width/height
 await figma.create({ type: "ELLIPSE", x:20, y:20, width:130, height:130,

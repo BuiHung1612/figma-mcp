@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+## [10.5.0] — 2026-12-25
+
+### Added
+- `create`, `render` and `modify` take `fillVariable`, `strokeVariable`, `variables: { field: name }` and `textStyle`. On icons the colour goes to the vectors.
+- `figma.query` returns the text, fill colour and source component of each node, and says when the limit left matches out.
+- `get_local_components` accepts `query`; it filters before the limit is applied.
+- The plugin window can be minimized to a small bar with the file name and connection status. The state is remembered.
+- `figma_write` reports the time spent per operation when it waited on Figma for a second or more, and warns when a script draws more than 20 blur effects.
+
+### Fixed
+- `setReactions`, `getReactions`, `removeReactions` and `setScrollBehavior` were documented but had no plugin handler. They now work, and a test compares the sandbox operations with the plugin handlers.
+- An `async` function with `...rest` parameters no longer crashes the script worker (boa_engine 0.21).
+- When a script crashes, times out or hits an engine limit, the server now removes the nodes it had created.
+- `setupDesignTokens` fails when a mode cannot be added or a value names an unknown mode. It used to overwrite the default mode silently.
+- `create` applies `fills`, a `VECTOR` without a size keeps the path's own size, and `modify` applies `strokeWeight` without `stroke`.
+- Binding `cornerRadius` or `padding` to a variable covers all four corners or sides, not only the first.
+
+### Faster
+- `render`, `batch` and `query` yield to Figma's UI about every 8 ms, and `query` stops at its limit instead of walking the whole page.
+- `figma.byKey` uses Figma's plugin-data lookup instead of testing every layer on the page.
+- Long reads and writes no longer stall while the Figma window is hidden or the screen is locked.
+- Variables and text styles are listed once per script instead of once per binding by name.
+- Screenshots and exports move the canvas only when the first image comes out blank.
+
 
 ## [10.4.1] — 2026-12-18
 

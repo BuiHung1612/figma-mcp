@@ -24,6 +24,20 @@ fn cap_components(data: &mut Value, limit: usize) {
     if truncated { data["truncated"] = json!(true); }
 }
 
+/// Keeps the components whose name, set name or description contains `query`. Runs before the
+/// cap, so a match past the limit is still found.
+fn filter_components(data: &mut Value, args: &Value) {
+    let Some(query) = args["query"].as_str().map(str::to_lowercase).filter(|q| !q.is_empty()) else { return };
+    let mut total = 0;
+    for key in ["components", "componentSets"] {
+        if let Some(list) = data.get_mut(key).and_then(Value::as_array_mut) {
+            list.retain(|c| ["name", "setName", "description"].iter().any(|f| c[*f].as_str().is_some_and(|s| s.to_lowercase().contains(&query))));
+            total += list.len();
+        }
+    }
+    data["total"] = json!(total);
+}
+
 /// Appends the entries of a continuation page that the first scan lacks and adopts its partial state.
 fn merge_components(data: &mut Value, more: Value) {
     for key in ["components", "componentSets"] {
@@ -236,6 +250,7 @@ pub(super) async fn figma_read(bridge: BridgeHandle, args: Value) -> ToolResult 
                         } else if operation == "get_local_components" && idx.stats.components_indexed {
                             if let Some(data) = &idx.raw_components {
                                 let mut data = data.clone();
+                                filter_components(&mut data, &args);
                                 cap_components(&mut data, clamp_limit(&args, 200, 500));
                                 data["cached"] = json!(true);
                                 return ToolResult::text(serde_json::to_string(&data).unwrap_or_default());
@@ -298,7 +313,7 @@ pub(super) async fn figma_read(bridge: BridgeHandle, args: Value) -> ToolResult 
     let output_path = args.get("outputPath").and_then(|v| v.as_str());
     match bridge.send_operation(operation, op_params, session_id).await {
         Ok(mut data) => {
-            if operation == "get_local_components" { cap_components(&mut data, clamp_limit(&args, 200, 500)); }
+            if operation == "get_local_components" { filter_components(&mut data, &args); cap_components(&mut data, clamp_limit(&args, 200, 500)); }
             if matches!(operation, "export_image" | "export_node" | "exportNode") && output_path.is_none() {
                 if let Some(saved) = save_export_to_temp(&data, "png").await {
                     return match saved { Ok(disk_res) => ToolResult::text(disk_res.to_string()), Err(e) => ToolResult::error(e) };
@@ -904,6 +919,14 @@ mod tests {
         let lower: std::collections::HashSet<_> = names.iter().map(|n| n.to_lowercase()).collect();
         assert_eq!(lower.len(), names.len(), "{names:?}");
         assert!(names[0].ends_with("out-Header.json"));
+    }
+
+    #[test]
+    fn component_query_filters_before_the_cap() {
+        let mut data = json!({"components": [{"name": "Card"}, {"name": "Primary", "setName": "Button"}], "componentSets": [{"name": "Button"}, {"name": "Tab", "description": "bottom button bar"}], "total": 4});
+        super::filter_components(&mut data, &json!({"query": "BUTTON"}));
+        super::cap_components(&mut data, 1);
+        assert_eq!((data["components"][0]["name"].clone(), data["total"].clone(), data["truncated"].clone()), (json!("Primary"), json!(3), json!(true)));
     }
 
     #[test]

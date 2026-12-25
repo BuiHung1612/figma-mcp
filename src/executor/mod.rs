@@ -62,10 +62,79 @@ pub struct ExecResult {
 type ScriptOutcome = (bool, Option<Value>, Option<String>);
 
 #[derive(Default)]
-struct Logs {
+struct RunState {
     lines: Vec<String>,
     bytes: usize,
     dropped: usize,
+    /// Operations were sent since the last commit_undo, so the plugin's journal may hold new nodes.
+    uncommitted: bool,
+    /// Operation name → calls and total round-trip time.
+    timings: std::collections::BTreeMap<String, (usize, std::time::Duration)>,
+    blurs: usize,
+}
+
+/// Blurs are redrawn on the GPU on every zoom and pan; past this many in one script, say so.
+const BLUR_WARNING: usize = 20;
+/// Scripts whose operations took less in total report no timings.
+const TIMING_REPORT: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn count_blurs(params: &Value) -> usize {
+    match params {
+        Value::Array(items) => items.iter().map(count_blurs).sum(),
+        Value::Object(map) => {
+            let own = map.get("type").and_then(Value::as_str).is_some_and(|t| t.to_uppercase().ends_with("BLUR") || t == "BG_BLUR");
+            usize::from(own) + map.values().map(count_blurs).sum::<usize>()
+        }
+        _ => 0,
+    }
+}
+
+impl RunState {
+    fn report(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if self.blurs > BLUR_WARNING {
+            lines.push(format!("[warn] This script drew {} blur effects. Many blurs make Figma slow; prefer a semi-transparent fill or a gradient, and keep blurs for a few top layers.", self.blurs));
+        }
+        let total: std::time::Duration = self.timings.values().map(|(_, time)| *time).sum();
+        if total >= TIMING_REPORT {
+            let mut ops: Vec<_> = self.timings.iter().collect();
+            ops.sort_by_key(|(_, (_, time))| std::cmp::Reverse(*time));
+            let slowest: Vec<String> = ops.iter().take(5)
+                .map(|(name, (calls, time))| format!("{name} ×{calls} {:.1}s", time.as_secs_f32())).collect();
+            lines.push(format!("[time] {:.1}s waiting on Figma: {}", total.as_secs_f32(), slowest.join(", ")));
+        }
+        lines
+    }
+}
+
+/// Sends one operation and records it for the rollback, timing and blur reports.
+async fn run_op(bridge: &BridgeHandle, sid: Option<&str>, state: &Mutex<RunState>, operation: &str, params: Value) -> Result<Value, String> {
+    let lock = || state.lock().unwrap_or_else(|e| e.into_inner());
+    let blurs = count_blurs(&params);
+    lock().uncommitted = true;
+    let started = std::time::Instant::now();
+    let result = bridge.send_operation(operation, params, sid).await;
+    let mut state = lock();
+    if operation == "commit_undo" { state.uncommitted = false; }
+    if result.is_ok() { state.blurs += blurs; }
+    let entry = state.timings.entry(operation.to_string()).or_default();
+    entry.0 += 1;
+    entry.1 += started.elapsed();
+    result
+}
+
+/// A crash, a deadline or an uncatchable engine limit skips the script's own cleanup, so the
+/// host removes what the script drew. The plugin runs this after any operation still in flight.
+async fn roll_back(bridge: &BridgeHandle, sid: Option<&str>) -> String {
+    let outcome = bridge.send_operation("rollback", json!({}), sid).await;
+    let _ = bridge.send_operation("commit_undo", json!({}), sid).await;
+    match outcome {
+        Ok(reply) => match reply["removed"].as_u64().unwrap_or(0) {
+            0 => String::new(),
+            n => format!(" — removed the {n} node(s) this call created; edits to existing nodes were kept"),
+        },
+        Err(e) => format!(" — cleanup could not be confirmed ({e}); inspect the canvas before retrying"),
+    }
 }
 
 // Shared HTTP client — reused across all execute_code calls so connection
@@ -102,7 +171,7 @@ fn js_to_json(value: &JsValue, context: &mut Context) -> Result<Option<Value>, S
     let json = context.global_object().get(js_string!("JSON"), context).map_err(|e| e.to_string())?;
     let stringify = json.as_object()
         .and_then(|object| object.get(js_string!("stringify"), context).ok())
-        .and_then(|function| function.as_callable().cloned())
+        .and_then(|function| function.as_callable())
         .ok_or("JSON.stringify is unavailable")?;
     let text = stringify.call(&json, std::slice::from_ref(value), context).map_err(|e| e.to_string())?;
     match text.as_string() {
@@ -112,10 +181,10 @@ fn js_to_json(value: &JsValue, context: &mut Context) -> Result<Option<Value>, S
 }
 
 /// Runs one host call from a script: bridge ops, icon/image downloads, logs.
-async fn handle_host(call: HostCall, bridge: &BridgeHandle, sid: Option<&str>, logs: &Mutex<Logs>) -> Result<Value, String> {
+async fn handle_host(call: HostCall, bridge: &BridgeHandle, sid: Option<&str>, logs: &Mutex<RunState>) -> Result<Value, String> {
     let http_client = http_client();
     match call {
-        HostCall::Op { operation, params } => bridge.send_operation(&operation, params, sid).await,
+        HostCall::Op { operation, params } => run_op(bridge, sid, logs, &operation, params).await,
         HostCall::Icon { name, opts } => {
             let size = opts.get("size").and_then(|v| v.as_f64()).unwrap_or(24.0);
             let fill = opts.get("fill").and_then(|v| v.as_str()).unwrap_or("#1E3150").to_string();
@@ -131,7 +200,7 @@ async fn handle_host(call: HostCall, bridge: &BridgeHandle, sid: Option<&str>, l
             obj.insert("svg".into(), json!(svg));
             obj.insert("fill".into(), json!(fill));
             obj.entry("name").or_insert_with(|| json!(format!("icon/{}", name.rsplit(':').next().unwrap_or(&name))));
-            bridge.send_operation("create", create_params, sid).await
+            run_op(bridge, sid, logs, "create", create_params).await
         }
         HostCall::IconSvg { name, opts } => {
             let size = opts.get("size").and_then(|v| v.as_f64()).unwrap_or(24.0);
@@ -157,7 +226,7 @@ async fn handle_host(call: HostCall, bridge: &BridgeHandle, sid: Option<&str>, l
             if let Some(x) = opts.get("x") { create_params["x"] = x.clone(); }
             if let Some(y) = opts.get("y") { create_params["y"] = y.clone(); }
             if let Some(cr) = opts.get("cornerRadius") { create_params["cornerRadius"] = cr.clone(); }
-            bridge.send_operation("create", create_params, sid).await
+            run_op(bridge, sid, logs, "create", create_params).await
         }
         HostCall::Log { level, msg } => {
             let line = match level.as_str() {
@@ -181,11 +250,11 @@ pub async fn execute_code(
     bridge: BridgeHandle,
     session_id: Option<String>,
 ) -> ExecResult {
-    let logs = Arc::new(Mutex::new(Logs::default()));
+    let logs = Arc::new(Mutex::new(RunState::default()));
     // The test binary cannot act as a worker. Exclude the in-process path
     // from production altogether; a failed spawn must not execute a script.
     #[cfg(test)]
-    let run = run_in_process(code.to_string(), bridge, session_id, logs.clone());
+    let run = run_in_process(code.to_string(), bridge.clone(), session_id.clone(), logs.clone());
     #[cfg(not(test))]
     let run = async {
         match spawn_worker() {
@@ -197,12 +266,18 @@ pub async fn execute_code(
         }
     };
     // Dropping a timed-out worker kills it (kill_on_drop), so a runaway script stops using CPU.
-    let (success, result, error) = tokio::time::timeout(SCRIPT_DEADLINE, run).await
+    let (success, result, mut error) = tokio::time::timeout(SCRIPT_DEADLINE, run).await
         .unwrap_or_else(|_| (false, None, Some(format!("Script exceeded the {}s deadline", SCRIPT_DEADLINE.as_secs()))));
 
     let logs = std::mem::take(&mut *logs.lock().unwrap_or_else(|e| e.into_inner()));
+    if !success && logs.uncommitted {
+        let note = roll_back(&bridge, session_id.as_deref()).await;
+        error.get_or_insert_default().push_str(&note);
+    }
+    let report = logs.report();
     let mut lines = logs.lines;
     if logs.dropped > 0 { lines.push(format!("…{} more lines", logs.dropped)); }
+    lines.extend(report);
     ExecResult { success, result, error, logs: lines }
 }
 
@@ -223,7 +298,7 @@ fn spawn_worker() -> std::io::Result<tokio::process::Child> {
 }
 
 #[cfg(not(test))]
-async fn run_in_worker(mut child: tokio::process::Child, code: &str, bridge: &BridgeHandle, sid: Option<&str>, logs: &Mutex<Logs>) -> ScriptOutcome {
+async fn run_in_worker(mut child: tokio::process::Child, code: &str, bridge: &BridgeHandle, sid: Option<&str>, logs: &Mutex<RunState>) -> ScriptOutcome {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     let (Some(mut stdin), Some(stdout), Some(mut stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
         return (false, None, Some("Script worker has no stdio".into()));
@@ -260,7 +335,7 @@ async fn run_in_worker(mut child: tokio::process::Child, code: &str, bridge: &Br
 }
 
 #[cfg(test)]
-async fn run_in_process(code: String, bridge: BridgeHandle, sid: Option<String>, logs: Arc<Mutex<Logs>>) -> ScriptOutcome {
+async fn run_in_process(code: String, bridge: BridgeHandle, sid: Option<String>, logs: Arc<Mutex<RunState>>) -> ScriptOutcome {
     type Request = (HostCall, std::sync::mpsc::Sender<Result<Value, String>>);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Request>();
     let handler = tokio::spawn(async move {
@@ -320,8 +395,8 @@ fn arg_json(args: &[JsValue], index: usize) -> Value {
 /// Host results reach JS as a JSON string the prelude parses; errors become exceptions.
 fn host_result(result: Result<Value, String>) -> Result<JsValue, JsError> {
     match result {
-        Ok(value) => Ok(JsValue::String(js_string!(serde_json::to_string(&value).unwrap_or_else(|_| "null".to_string())))),
-        Err(error) => Err(JsError::from_opaque(JsValue::String(js_string!(error)))),
+        Ok(value) => Ok(JsValue::from(js_string!(serde_json::to_string(&value).unwrap_or_else(|_| "null".to_string())))),
+        Err(error) => Err(JsError::from_opaque(JsValue::from(js_string!(error)))),
     }
 }
 
@@ -427,11 +502,26 @@ api.batch = async (operations) => {
         throw error;
     }
 };
-api.getNodeById = async (id) => (__callHost("query", { id })[0] || null);
-api.getChildren = async (parentId) => __callHost("query", { parentId });
-api.getPageNodes = async () => {
-    const raw = __callHost("query", {});
-    return Array.isArray(raw) ? raw : [];
+// query returns a plain array; when the limit cut it short, the log and nodes.truncated say so.
+api.query = async (params = {}) => {
+    const reply = __callHost("query", { ...params, envelope: true });
+    if (Array.isArray(reply)) return reply; // plugin older than the envelope
+    if (reply.truncated) {
+        reply.nodes.truncated = true;
+        console.warn("query returned the first " + reply.limit + (reply.total ? " of " + reply.total : "") + " matches, more exist. Narrow it with parentId, type or name, or raise limit.");
+    }
+    return reply.nodes;
+};
+api.getNodeById = async (id) => ((await api.query({ id }))[0] || null);
+api.getChildren = async (parentId) => api.query({ parentId });
+api.getPageNodes = async () => api.query();
+api.getLocalComponents = async ({ query, ...params } = {}) => {
+    const data = __callHost("get_local_components", params);
+    if (!query) return data;
+    const needle = String(query).toLowerCase();
+    const hit = (c) => [c.name, c.setName, c.description].some((s) => s && s.toLowerCase().includes(needle));
+    const components = data.components.filter(hit), componentSets = data.componentSets.filter(hit);
+    return { ...data, components, componentSets, total: components.length + componentSets.length };
 };
 api.byKey = async (key, opts = {}) => __callHost("find_by_key", { ...opts, key });
 api.zoomToFit = async (opts = {}) => {
@@ -522,11 +612,11 @@ const figma = new Proxy(api, {
         // Code can close the async wrapper early, leaving a non-promise completion value.
         let Some(object) = value.as_object() else { return Ok(value) };
         let promise = JsPromise::from_object(object.clone())?;
-        context.run_jobs();
+        context.run_jobs()?;
         match promise.state() {
             PromiseState::Fulfilled(value) => Ok(value),
             PromiseState::Rejected(error) => Err(JsError::from_opaque(error)),
-            PromiseState::Pending => Err(JsError::from_opaque(JsValue::String(js_string!("Sandbox promise did not settle")))),
+            PromiseState::Pending => Err(JsError::from_opaque(JsValue::from(js_string!("Script stopped before it finished: a loop ran past 1,000,000 iterations, or it awaited a promise that never settles")))),
         }
     });
 
@@ -599,6 +689,46 @@ mod tests {
         assert!(!ok);
         assert!(result.is_none());
         assert!(message.unwrap_or_default().contains("ordinary"));
+    }
+
+    #[test]
+    fn async_functions_accept_rest_parameters() {
+        // boa_engine 0.19 panicked here and took the script worker down.
+        let (ok, result, error) = super::run_script("async function f(...a) { return a.length; } const g = async (x, ...a) => a; return [await f(1, 2), await g(1, 2)];",
+            Box::new(|_| Ok(serde_json::Value::Null)));
+        assert!(ok, "{error:?}");
+        assert_eq!(result, Some(serde_json::json!([2, [2]])));
+    }
+
+    #[test]
+    fn query_reports_truncation_and_components_filter_by_query() {
+        use super::{run_script, HostCall};
+        use serde_json::json;
+        let (ok, result, error) = run_script("const n = await figma.query({ type: 'TEXT' }); const c = await figma.getLocalComponents({ query: 'BTN' }); return [n.length, n.truncated, c.total, c.components[0].name];",
+            Box::new(|call| match call {
+                HostCall::Op { operation, .. } if operation == "query" => Ok(json!({"nodes": [{"id": "1:1"}], "truncated": true, "limit": 1})),
+                HostCall::Op { operation, .. } if operation == "get_local_components" =>
+                    Ok(json!({"components": [{"name": "card"}, {"name": "btn/primary"}], "componentSets": [], "total": 2})),
+                HostCall::Log { level, msg } => { assert!(level == "warn" && msg.contains("more exist"), "{msg}"); Ok(json!(null)) }
+                _ => Ok(json!(null)),
+            }));
+        assert!(ok, "{error:?}");
+        assert_eq!(result, Some(json!([1, true, 1, "btn/primary"])));
+    }
+
+    #[test]
+    fn run_state_reports_slow_operations_and_many_blurs() {
+        use serde_json::json;
+        let tree = json!({"tree": {"type": "FRAME", "effects": [{"type": "BACKGROUND_BLUR"}, {"type": "DROP_SHADOW"}],
+            "children": [{"type": "TEXT", "effects": [{"type": "LAYER_BLUR"}]}]}});
+        assert_eq!(super::count_blurs(&tree), 2);
+        let mut state = super::RunState { blurs: super::BLUR_WARNING, ..Default::default() };
+        state.timings.insert("query".into(), (2, std::time::Duration::from_millis(200)));
+        assert!(state.report().is_empty());
+        state.blurs += 1;
+        state.timings.insert("render".into(), (3, std::time::Duration::from_millis(1800)));
+        let report = state.report().join("\n");
+        assert!(report.contains("21 blur effects") && report.contains("2.0s waiting on Figma: render ×3 1.8s, query ×2 0.2s"), "{report}");
     }
 
     #[tokio::test]

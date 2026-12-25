@@ -112,6 +112,14 @@
       flex-shrink: 0;
     }
 
+    /* Minimized: only the file name, the connection status and the expand button */
+    #expand-btn { display: none; }
+    .collapsed .app { padding: 4px; }
+    .collapsed .app > :not(.header), .collapsed .resize-grip, .collapsed .brand-logo, .collapsed .brand-title-row,
+    .collapsed .header-actions > :not(#status-pill):not(#expand-btn) { display: none !important; }
+    .collapsed .header { height: 100%; padding: 0 4px; border: 0; box-shadow: none; background: none; }
+    .collapsed #expand-btn { display: flex; }
+
     /* ── INDEXING PROGRESS BAR ── */
     .index-progress-wrap {
       display: none;
@@ -163,7 +171,7 @@
     .brand-title-row { display: flex; align-items: baseline; gap: 5px; min-width: 0; }
     .brand-name { overflow: hidden; text-overflow: ellipsis; }
     .brand-ver { flex-shrink: 0; }
-    @media (max-width: 380px) { .brand-ver { display: none; } }
+    @media (max-width: 380px) { .brand-ver, .status-pill.connected #status-text { display: none; } }
     .brand-name { font-size: 13px; font-weight: 800; white-space: nowrap; letter-spacing: -0.02em; color: var(--ink); line-height: 1.05; }
     .brand-ver {
       font-size: 8.5px; font-weight: 700; color: var(--ink); font-family: var(--font-mono);
@@ -624,7 +632,7 @@
         <div class="brand-info">
           <div class="brand-title-row">
             <span class="brand-name">Figma Rust MCP</span>
-            <span class="brand-ver" id="runtime-version">v10.4.1</span>
+            <span class="brand-ver" id="runtime-version">v10.5.0</span>
           </div>
           <span class="brand-file" id="doc-display" title="Active Document">Ready</span>
         </div>
@@ -666,6 +674,13 @@
         <button type="button" class="status-pill" id="status-pill" onclick="handleStatusClick()" title="Connection status. Click for details" aria-label="Connection status: Connecting. Click for details">
           <span class="dot yellow" id="dot" aria-hidden="true"></span>
           <span id="status-text">Connecting</span>
+        </button>
+
+        <button type="button" class="header-icon-btn" id="collapse-btn" onclick="setCollapsed(true)" title="Minimize" aria-label="Minimize the plugin window">
+          <svg aria-hidden="true" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M5 12h14"/></svg>
+        </button>
+        <button type="button" class="header-icon-btn" id="expand-btn" onclick="setCollapsed(false)" title="Expand" aria-label="Expand the plugin window">
+          <svg aria-hidden="true" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4h5v5M20 4l-7 7M9 20H4v-5M4 20l7-7"/></svg>
         </button>
       </div>
     </header>
@@ -1639,7 +1654,14 @@
       if (state === "yellow") statusPill.classList.add("connecting");
     }
 
+    // The main thread resizes the window and answers with window-state, which flips the layout.
+    function setCollapsed(collapsed) {
+      parent.postMessage({ pluginMessage: { type: "set-collapsed", collapsed: collapsed } }, "*");
+    }
+
     function handleStatusClick() {
+      // The minimized bar has no room for the guide or the toast.
+      if (document.body.classList.contains("collapsed")) { setCollapsed(false); return; }
       if (!wsConnected) {
         showSetupGuide();
       } else {
@@ -2290,6 +2312,16 @@
       var msg = event.data.pluginMessage;
       if (!msg) return;
 
+      if (msg.type === "yield") {
+        parent.postMessage({ pluginMessage: { type: "yield-echo", id: msg.id } }, "*");
+        return;
+      }
+
+      if (msg.type === "window-state") {
+        document.body.classList.toggle("collapsed", msg.collapsed === true);
+        return;
+      }
+
       if (msg.type === "session-info") {
         runtimeCapabilities = { type: "runtime-capabilities", runtimeVersion: msg.runtimeVersion,
           protocolVersion: msg.protocolVersion, operations: msg.operations, documentId: msg.documentId };
@@ -2464,7 +2496,7 @@
         window.addEventListener("pointerup", onPointerUp, { signal: uiEvents.signal });
       }, { signal: uiEvents.signal });
     })();
-    Object.assign(window, { clearLog, closeKeyModal, copyFileLink, copyLogs, copySelectionId, copySelectionLink, exportSelectionImage, focusSelection, handleStatusClick, reconnect, saveFileKeyFromModal, setLogFilter, triggerManualReindex });
+    Object.assign(window, { clearLog, closeKeyModal, copyFileLink, copyLogs, copySelectionId, copySelectionLink, exportSelectionImage, focusSelection, handleStatusClick, reconnect, saveFileKeyFromModal, setCollapsed, setLogFilter, triggerManualReindex });
     parent.postMessage({ pluginMessage: { type: "runtime-ready" } }, "*");
   })();
   </script>

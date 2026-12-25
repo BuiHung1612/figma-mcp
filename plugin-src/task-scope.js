@@ -118,10 +118,12 @@ async function validateTaskOperation(operation, params, taskId, depth) {
   } else if (key === "group") {
     if (!Array.isArray(params.nodeIds) || !params.nodeIds.length) throw new Error("Task group requires nodeIds");
     for (var gi = 0; gi < params.nodeIds.length; gi++) await taskNode(params.nodeIds[gi], root, false);
-  } else if (["modify", "resize", "clone", "delete", "remove", "ungroup", "flatten", "setcomponentproperties", "swapcomponent", "detach"].indexOf(key) !== -1) {
+  } else if (["modify", "resize", "clone", "delete", "remove", "ungroup", "flatten", "setcomponentproperties", "swapcomponent", "detach",
+    "setreactions", "removereactions", "setscrollbehavior"].indexOf(key) !== -1) {
     var ids = params.ids || [params.id || params.nodeId || params.targetId || params.target_id];
     if (!Array.isArray(ids) || !ids.length) throw new Error("Invalid task node IDs");
-    for (var ni = 0; ni < ids.length; ni++) await taskNode(ids[ni], root, key === "modify" || key === "resize" || key === "setcomponentproperties" || key === "swapcomponent");
+    for (var ni = 0; ni < ids.length; ni++) await taskNode(ids[ni], root, key === "modify" || key === "resize" || key === "setcomponentproperties" || key === "swapcomponent" ||
+      key === "setreactions" || key === "removereactions" || key === "setscrollbehavior");
     // Canonicalize targets so a handler cannot fall back to a name elsewhere.
     if (!params.ids) params.id = ids[0];
     delete params.nodeName;

@@ -71,7 +71,7 @@ test('multiple tabs, reconnect ownership and independent frame tasks across MCP 
         const child = { id: `child-${suffix}`, type: 'TEXT', parent: root }; root.children.push(child);
         nodes.set(root.id, root); nodes.set(child.id, child);
       }
-      state.runtime = vm.createContext({ handlers: {}, journalFor: () => [], rollbackJournal: () => 0, figma: { commitUndo() {} },
+      state.runtime = vm.createContext({ handlers: {}, journalFor: () => [], rollbackJournal: () => state.drawn || 0, clearLocalTokenLists() {}, uiSlicer: () => async () => {}, figma: { commitUndo() {} },
         findNodeByIdAsync: async id => nodes.get(id), yieldToUI: async () => {} });
       vm.runInContext(readFileSync('plugin-src/task-scope.js', 'utf8'), state.runtime);
       vm.runInContext(readFileSync('plugin-src/handlers-write-ops.js', 'utf8'), state.runtime);
@@ -148,6 +148,14 @@ test('multiple tabs, reconnect ownership and independent frame tasks across MCP 
   assert.equal(oom.isError, true); assert.match(oom.content[0].text, /out of memory/);
   assert.equal(server.exitCode, null, 'the daemon survives a script that runs out of memory');
   assert.deepEqual(actions, ['paused', 'other-tab', 'second', 'other-task']);
+  // A crash or an engine limit skips the script's own cleanup; the server removes what it drew.
+  tabB.drawn = 2;
+  for (const [body, reason] of [['let s = "x"; while (true) s += s;', /out of memory/], ['while (true) {}', /loop/i]]) {
+    const died = await rpc('figma_write', { taskId: taskC.taskId, code: `await figma.status(); ${body}` });
+    assert.equal(died.isError, true); assert.match(died.content[0].text, reason);
+    assert.match(died.content[0].text, /removed the 2 node\(s\) this call created/);
+  }
+  tabB.drawn = 0;
   const returned = ok(await first('figma_write', { taskId: taskA.taskId,
     code: 'await figma.modify({id:"child-a",note:"settled"}); return "done";' }));
   assert.equal(returned.content[0].text, 'Result: "done"');

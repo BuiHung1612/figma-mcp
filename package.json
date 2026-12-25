@@ -1,6 +1,6 @@
 {
   "name": "figma-rust-mcp",
-  "version": "10.4.1",
+  "version": "10.5.0",
   "description": "Local Rust MCP for Figma Desktop. Inspect and edit designs. Export HTML, tokens, and assets.",
   "mcpName": "io.github.BuiHung1612/figma-rust-mcp",
   "type": "module",

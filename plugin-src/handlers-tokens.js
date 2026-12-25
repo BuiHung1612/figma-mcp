@@ -14,14 +14,14 @@ async function findCollectionAsync(collectionId) {
 }
 
 // T-2: Find variable by id OR name (with optional collectionId scope)
-// Uses getLocalVariablesAsync() — 1 call instead of N getVariableByIdAsync calls
 async function findVariableAsync(variableId, variableName, collectionId) {
   if (variableId) {
     var v = await figma.variables.getVariableByIdAsync(variableId);
     if (v) return v;
   }
-  if (variableName) {
-    var allVars = await figma.variables.getLocalVariablesAsync();
+  // Second pass: the cached list may predate the variable.
+  for (var pass = 0; variableName && pass < 2; pass++) {
+    var allVars = await localTokenList("variables", pass === 1);
     for (var i = 0; i < allVars.length; i++) {
       var lv = allVars[i];
       if (!lv || lv.name !== variableName) continue;
@@ -70,6 +70,7 @@ handlers.createVariable = async function(params) {
   var collection = await findCollectionAsync(collectionId);
   if (!collection) throw new Error("Collection not found: " + collectionId);
 
+  clearLocalTokenLists();
   var variable = figma.variables.createVariable(name, collection, resolvedType);
 
   // Set value for default mode
@@ -289,17 +290,37 @@ handlers.applyVariable = async function(params) {
   var variable = await findVariableAsync(variableId, variableName, null);
   if (!variable) throw new Error("Variable not found: " + (variableId || variableName));
 
+  await bindVariable(node, field, variable);
+
+  return {
+    nodeId: node.id,
+    nodeName: node.name,
+    field: field,
+    variableId: variable.id,
+    variableName: variable.name,
+  };
+};
+
+// Shorthands that cover several Figma fields.
+var MULTI_VARIABLE_FIELDS = {
+  cornerRadius: ["topLeftRadius", "topRightRadius", "bottomLeftRadius", "bottomRightRadius"],
+  padding: ["paddingTop", "paddingBottom", "paddingLeft", "paddingRight"],
+};
+
+async function bindVariable(node, field, variable) {
+  if (MULTI_VARIABLE_FIELDS[field]) {
+    for (var mf = 0; mf < MULTI_VARIABLE_FIELDS[field].length; mf++) await bindVariable(node, MULTI_VARIABLE_FIELDS[field][mf], variable);
+    return;
+  }
   // Map friendly field aliases → Figma Plugin API setBoundVariable field names
   var fieldMap = {
     "fill": "fills", "fills": "fills",
     "stroke": "strokes", "strokes": "strokes",
     "opacity": "opacity",
     "width": "width", "height": "height",
-    "cornerRadius": "topLeftRadius",
     "topLeftRadius": "topLeftRadius", "topRightRadius": "topRightRadius",
     "bottomLeftRadius": "bottomLeftRadius", "bottomRightRadius": "bottomRightRadius",
     "itemSpacing": "itemSpacing", "counterAxisSpacing": "counterAxisSpacing",
-    "padding": "paddingTop",
     "paddingTop": "paddingTop", "paddingBottom": "paddingBottom",
     "paddingLeft": "paddingLeft", "paddingRight": "paddingRight",
     "fontSize": "fontSize",
@@ -354,15 +375,41 @@ handlers.applyVariable = async function(params) {
     }
     node.setBoundVariable(figmaField, variable);
   }
+}
 
-  return {
-    nodeId: node.id,
-    nodeName: node.name,
-    field: field,
-    variableId: variable.id,
-    variableName: variable.name,
-  };
-};
+// fillVariable / strokeVariable / variables / textStyle of create, render and modify.
+// Everything is looked up first, so an unknown name fails before the node changes.
+async function resolveTokenBindings(params) {
+  var fields = Object.assign({}, params.variables);
+  if (params.fillVariable !== undefined) fields.fill = params.fillVariable;
+  if (params.strokeVariable !== undefined) fields.stroke = params.strokeVariable;
+  var bindings = { variables: [], textStyleId: null }, names = Object.keys(fields);
+  for (var i = 0; i < names.length; i++) {
+    var ref = String(fields[names[i]]), isId = ref.indexOf("VariableID:") === 0;
+    var variable = await findVariableAsync(isId ? ref : null, isId ? null : ref, null);
+    if (!variable) throw new Error("Variable not found: " + ref + " (for " + names[i] + ")");
+    bindings.variables.push({ field: names[i], variable: variable });
+  }
+  if (params.textStyle !== undefined) bindings.textStyleId = await findTextStyleId(String(params.textStyle));
+  return bindings;
+}
+
+async function applyTokenBindings(node, bindings, isSvg) {
+  if (bindings.textStyleId) {
+    if (node.type !== "TEXT") throw new Error("textStyle needs a TEXT node, got " + node.type);
+    await setNodeTextStyle(node, bindings.textStyleId);
+  }
+  for (var i = 0; i < bindings.variables.length; i++) {
+    var b = bindings.variables[i];
+    if (!isSvg || (b.field !== "fill" && b.field !== "stroke")) { await bindVariable(node, b.field, b.variable); continue; }
+    // An icon's colour sits on its vectors: outline icons use strokes, solid ones fills.
+    var vectors = node.findAll(function(n) { return n.type === "VECTOR"; });
+    for (var v = 0; v < vectors.length; v++) {
+      var outline = !(vectors[v].fills && vectors[v].fills.length) && vectors[v].strokes && vectors[v].strokes.length;
+      await bindVariable(vectors[v], b.field === "stroke" || outline ? "stroke" : "fill", b.variable);
+    }
+  }
+}
 
 // createPaintStyle — create a reusable local paint style
 handlers.createPaintStyle = async function(params) {
@@ -400,6 +447,7 @@ handlers.createTextStyle = async function(params) {
   if (!name) throw new Error("Style name is required");
 
   invalidateStyleNameMap();
+  clearLocalTokenLists();
   var style = figma.createTextStyle();
   style.name = name;
   style.description = description;
@@ -521,6 +569,7 @@ handlers.setupDesignTokens = async function(params) {
   var fonts = params.fonts || {};
   var textStyles = params.textStyles || {};
   var requestedModes = params.modes || null;
+  clearLocalTokenLists();
 
   // Find or create collection
   var collection = null;
@@ -530,26 +579,37 @@ handlers.setupDesignTokens = async function(params) {
       collection = allCollections[ci]; break;
     }
   }
-  if (!collection) {
-    collection = figma.variables.createVariableCollection(collectionName);
-  }
+  // Check every mode name before writing: a value for an unknown mode used to
+  // overwrite the default mode.
+  var modeNames = (collection ? collection.modes.map(function(m) { return m.name; }) : [])
+    .concat(Array.isArray(requestedModes) ? requestedModes : []);
+  [colors, numbers, fontSizes, fonts].forEach(function(group) {
+    Object.keys(group).forEach(function(tokenName) {
+      var spec = group[tokenName];
+      if (!spec || typeof spec !== "object" || Array.isArray(spec)) return;
+      Object.keys(spec).forEach(function(modeName) {
+        if (modeNames.indexOf(modeName) === -1) {
+          throw new Error("setupDesignTokens: \"" + tokenName + "\" has a value for unknown mode \"" + modeName + "\". Modes: " +
+            (modeNames.join(", ") || "none") + ". List every mode in modes: [...].");
+        }
+      });
+    });
+  });
+  var newCollection = !collection;
+  if (newCollection) collection = figma.variables.createVariableCollection(collectionName);
 
   // Apply requested modes (rename default + add missing)
   if (Array.isArray(requestedModes) && requestedModes.length > 0) {
-    var existingModes = collection.modes;
-    if (existingModes.length >= 1 && existingModes[0].name !== requestedModes[0]) {
-      try { collection.renameMode(existingModes[0].modeId, requestedModes[0]); }
-      catch (e) {}
-    }
-    for (var rm = 1; rm < requestedModes.length; rm++) {
-      var rmName = requestedModes[rm];
-      var modeExists = false;
-      for (var em = 0; em < collection.modes.length; em++) {
-        if (collection.modes[em].name === rmName) { modeExists = true; break; }
+    var hasMode = function(name) { return collection.modes.some(function(m) { return m.name === name; }); };
+    try {
+      if (!hasMode(requestedModes[0])) collection.renameMode(collection.modes[0].modeId, requestedModes[0]);
+      for (var rm = 1; rm < requestedModes.length; rm++) {
+        if (!hasMode(requestedModes[rm])) collection.addMode(requestedModes[rm]);
       }
-      if (!modeExists) {
-        try { collection.addMode(rmName); } catch (e) {}
-      }
+    } catch (e) {
+      if (newCollection) collection.remove();
+      throw new Error("setupDesignTokens: could not set up modes " + requestedModes.join(", ") + ": " + (e && e.message || e) +
+        ". The number of modes depends on the Figma plan; no values were written.");
     }
   }
 
@@ -583,8 +643,8 @@ handlers.setupDesignTokens = async function(params) {
     if (valueSpec && typeof valueSpec === "object" && !Array.isArray(valueSpec)) {
       var keys = Object.keys(valueSpec);
       for (var k = 0; k < keys.length; k++) {
-        var mid = modesByName[keys[k]] || defaultModeId;
-        variable.setValueForMode(mid, mapValueFn(valueSpec[keys[k]]));
+        if (!modesByName[keys[k]]) throw new Error("Mode not found: " + keys[k]);
+        variable.setValueForMode(modesByName[keys[k]], mapValueFn(valueSpec[keys[k]]));
       }
     } else {
       // Scalar — apply to every mode so non-default modes don't end up with placeholder values
@@ -784,6 +844,23 @@ function getStringVarValue(variable, modeId) {
   } catch (e) { return null; }
 }
 
+async function findTextStyleId(name) {
+  for (var pass = 0, styles; pass < 2; pass++) {
+    styles = await localTokenList("textStyles", pass === 1);
+    for (var i = 0; i < styles.length; i++) if (styles[i].name === name || styles[i].id === name) return styles[i].id;
+  }
+  throw new Error("Text style not found: \"" + name + "\". Available: " + styles.map(function(s) { return s.name; }).join(", "));
+}
+
+async function setNodeTextStyle(node, styleId) {
+  try {
+    var style = await figma.getStyleByIdAsync(styleId);
+    if (style && style.fontName) await ensureFontLoaded(style.fontName.family, style.fontName.style);
+  } catch (e) {}
+  if (node.setTextStyleIdAsync) await node.setTextStyleIdAsync(styleId);
+  else node.textStyleId = styleId;
+}
+
 // applyTextStyle — apply a text style by name to a TEXT node
 handlers.applyTextStyle = async function(params) {
   var nodeId = params.nodeId || params.id;
@@ -797,32 +874,8 @@ handlers.applyTextStyle = async function(params) {
   if (!node) throw new Error("Node not found: " + nodeId);
   if (node.type !== "TEXT") throw new Error("applyTextStyle requires a TEXT node, got: " + node.type);
 
-  var resolvedStyleId = styleId;
-  if (!resolvedStyleId) {
-    // BUG-01: only use async API
-    var styles = await figma.getLocalTextStylesAsync();
-    if (!styles) throw new Error("Could not list text styles");
-    for (var i = 0; i < styles.length; i++) {
-      if (styles[i].name === styleName) { resolvedStyleId = styles[i].id; break; }
-    }
-    if (!resolvedStyleId) {
-      throw new Error("Text style not found: \"" + styleName + "\". Available: " +
-        styles.map(function(s) { return s.name; }).join(", "));
-    }
-  }
-
-  try {
-    var styleObj = await figma.getStyleByIdAsync ? await figma.getStyleByIdAsync(resolvedStyleId) : figma.getStyleById(resolvedStyleId);
-    if (styleObj && styleObj.fontName) {
-      await ensureFontLoaded(styleObj.fontName.family, styleObj.fontName.style);
-    }
-  } catch (e) {}
-
-  if (node.setTextStyleIdAsync) {
-    await node.setTextStyleIdAsync(resolvedStyleId);
-  } else {
-    node.textStyleId = resolvedStyleId;
-  }
+  var resolvedStyleId = styleId || await findTextStyleId(styleName);
+  await setNodeTextStyle(node, resolvedStyleId);
 
   return {
     nodeId: node.id,

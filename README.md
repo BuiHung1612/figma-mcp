@@ -16,7 +16,8 @@ The npm package, executable and MCP server are all named **`figma-rust-mcp`**.
   SVG/PNG assets. Export CSS, Tailwind, TypeScript or DTCG tokens, or scaffold
   an HTML or React + Tailwind design system.
 - **Write on canvas.** Use `figma_write` for auto-layout, components, variables,
-  and keyed trees. Scripts run in a separate, resource-limited JS worker.
+  and keyed trees. Bind variables and text styles while drawing, and link screens
+  into a prototype. Scripts run in a separate, resource-limited JS worker.
 - **Work across tabs.** Choose the exact `sessionId` and, for separate areas of
   one file, reserve a frame for each agent.
 - **Check the result.** `figma_verify_ui` compares browser measurements with a
@@ -110,7 +111,7 @@ If you installed the background service before v10.4.0, run this once to enable
 managed updates; you do not need to re-import the plugin:
 
 ```bash
-npx -y figma-rust-mcp@10.4.1 --install-service
+npx -y figma-rust-mcp@10.5.0 --install-service
 ```
 
 A standalone or source-built bridge, Linux, Windows, and upgrades to a new major
@@ -209,7 +210,14 @@ Alternatively, configure a stdio subprocess via NPX:
 }
 ```
 
-### 4. Diagnose a stale Figma runtime
+### 4. Minimize the plugin window
+
+Click **−** in the plugin header to shrink the window to a small bar with the
+file name, the connection status and an expand button. The plugin keeps working
+and stays minimized the next time you open it. Click the status or the expand
+button to restore the window. Closing the window stops the plugin.
+
+### 5. Diagnose a stale Figma runtime
 
 Check the runtime bundle currently served to Figma Desktop:
 
@@ -239,7 +247,7 @@ Bridge connection, connected tabs (`sessionId`), index health, queue length and 
 Every read, search and export. **`operation`**:
 - **Nodes**: `read_nodes` (canonical flat API), `inspect_node` (one node with CSS, layout, tokens, typography; defaults to the selection), `get_selection`, `get_spec`, `get_page_nodes`, `scan_design`, `get_css`.
 - **Search and index**: `search_nodes` (`query`, `nodeType`, optional subtree root `nodeId`), `search_components`, `search_styles` (`styleType`), `search_variables` (`collection`), `subtree`, `typography` (text/font table with mixed runs), `index_status`, `refresh`. See [optional background indexing](#optional-background-indexing).
-- **Design system**: `rules` (markdown rule sheet of tokens, text styles and components), `get_styles`, `get_variables`, `get_tokens`, `get_local_components`, `get_component_map`, `get_unmapped_components`.
+- **Design system**: `rules` (markdown rule sheet of tokens, text styles and components), `get_styles`, `get_variables`, `get_tokens`, `get_local_components` (optional `query` matches name, set or description), `get_component_map`, `get_unmapped_components`.
 - **Export**: `screenshot`, `export_image` (png/jpg, `scale`), `export_svg`. Pass `outputPath` to save to disk instead of returning data.
 
 Node reads (`read_nodes`, `inspect_node`, `get_selection`, `subtree`, `typography`)
@@ -266,18 +274,25 @@ Executes JavaScript draw commands inside the sandboxed VM to build or modify des
 - Supports Auto-layout (`layoutMode`, `itemSpacing`, `padding`), typography, fills, strokes, corner radius, drop shadows, and component creation.
 - Supports icon loading: `figma.loadIcon("ionicons", "heart", { size: 24, fill: "#ff4757" })`.
 - Supports image insertion: `figma.loadImage(url, { width: 300, height: 200 })`.
+- Binds variables and text styles while drawing: `fillVariable`, `strokeVariable`, `variables`, `textStyle`.
 - Supports Design Tokens: `createVariableCollection`, `createVariable`, `addVariableMode`, `applyVariable`.
-- Supports Prototyping & Reactions: `setReactions`, `getReactions`, `setScrollBehavior`.
+- Supports Prototyping & Reactions: `setReactions`, `getReactions`, `removeReactions`, `setScrollBehavior`.
+- `figma.query` returns text, fill color and source component with each node, and warns when `limit` (default 500) leaves matches out.
+- The log lists time per operation when a script waits on Figma for a second or more, and warns above 20 blur effects, which slow Figma down.
 
-A failed script or batch is **not a transaction**. The plugin tries to remove
-nodes created by that attempt, but edits or deletions of existing nodes may
+Long `render`, `batch` and `query` calls yield to Figma's UI about every 8 ms.
+Screenshots and image exports move the canvas only if the first image is blank.
+
+A failed script or batch is **not a transaction**. The bridge tries to remove
+nodes created by that attempt, also when the script crashes or times out, but edits or deletions of existing nodes may
 remain. Failed batches return an error and a `batchOutcome` with completed
 operation indexes and reported IDs, the failed step and candidate IDs, and any
 skipped operations or cleanup that could not be confirmed. Inspect the canvas
 before retrying. You can decide whether to undo the write if it is still the
 latest Figma undo step.
 
-Each write runs in a separate Boa worker with a time and heap limit. If the
+Each write runs in a separate worker (the [Boa](https://boajs.dev) JavaScript
+engine) with a time and heap limit. If the
 worker cannot start, the server reports the failure rather than running the
 script inside the daemon.
 
