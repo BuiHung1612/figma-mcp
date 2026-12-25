@@ -55,7 +55,7 @@ Other operations. Nodes: get_selection, read_nodes (flat raw records; fields, ex
                     "absolute": { "type": "boolean", "description": "get_selection: absoluteBoundingBox on every node." },
                     "mode": {"type":"string","enum":["overview","spec","detail","outline"],"description":"get_spec: overview (default, depth 2), spec (one section deep), detail (one node), outline (whole subtree as one line per layer: text styles, spacing, colors with token names; vectors pruned, repeated siblings collapsed — the cheapest way to implement a design)."},
                     "maxBytes": {"type":"integer","minimum":1024,"maximum":1000000,"description":"get_spec page byte target (default 24000)."},
-                    "query": { "type": "string", "description": "search_* text." },
+                    "query": { "type": "string", "description": "search_* text; for get_local_components, keeps components whose name, set or description contains it." },
                     "nodeType": { "type": "string", "description": "search_nodes type filter (FRAME, TEXT, INSTANCE...)." },
                     "styleType": { "type": "string", "enum": ["PAINT", "TEXT", "EFFECT"], "description": "search_styles filter." },
                     "collection": { "type": "string", "description": "search_variables collection filter." },

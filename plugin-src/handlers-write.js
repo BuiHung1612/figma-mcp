@@ -69,35 +69,68 @@ handlers.createPage = async (params) => {
   return { id: page.id, name: page.name };
 };
 
+// What a query hit says beyond nodeToInfo: the text, the colour and the source component.
+var QUERY_TEXT_LIMIT = 300;
+async function queryInfo(node, wholeText) {
+  var info = nodeToInfo(node);
+  if (node.type === "TEXT") {
+    var text = node.characters || "";
+    info.content = !wholeText && text.length > QUERY_TEXT_LIMIT ? text.slice(0, QUERY_TEXT_LIMIT) + "…" : text;
+  }
+  var fill = getFillHex(node);
+  if (fill) info.fill = fill;
+  else if (Array.isArray(node.fills)) {
+    var visible = node.fills.filter(function(p) { return p.visible !== false; });
+    if (visible.length) info.fill = visible[visible.length - 1].type;
+  }
+  if (node.type === "INSTANCE") {
+    var main = await getMainComponentSafe(node);
+    if (main) info.component = { id: main.id, name: main.parent && main.parent.type === "COMPONENT_SET" ? main.parent.name + "/" + main.name : main.name };
+  }
+  return info;
+}
+
+// Returns an array; with envelope: true, { nodes, truncated, limit, total? }. The sandbox asks
+// for the envelope and warns the script when hits were left out.
 handlers.query = async (params) => {
   params = params || {};
   var type = params.type;
   var name = params.name || params.nodeName || params.query || params.q;
   var id = params.id || params.nodeId;
   var parentId = params.parentId, limit = params.limit || 500;
+  var hits = [], total;
   if (id) {
     const n = await findNodeByIdAsync(id);
-    return n ? [nodeToInfo(n)] : [];
+    if (n) hits.push(n);
+    total = hits.length;
+  } else {
+    var scope = figma.currentPage;
+    if (parentId) {
+      scope = await findNodeByIdAsync(parentId);
+      if (!scope) throw new Error("parentId not found: " + parentId);
+    }
+    var needle = typeof name === "string" ? name.toLowerCase() : null;
+    var matches = function(n) {
+      return (!type || n.type === type) && (!name || n.name === name || (needle !== null && n.name.toLowerCase().includes(needle)));
+    };
+    if (!type && !name && !params.deep) {
+      hits = scope.children || [];
+      total = hits.length;
+    } else {
+      // One hit past the limit is enough to know that some were left out.
+      await walkTreeSliced(scope.children || [], true, function(n) {
+        if (matches(n) && hits.push(n) > limit) return "stop";
+      });
+      if (hits.length <= limit) total = hits.length;
+    }
   }
-  // BUG-03: parentId filter scopes search to a subtree; default cap raised 100 → 500.
-  var scope = figma.currentPage;
-  if (parentId) {
-    var parent = await findNodeByIdAsync(parentId);
-    if (!parent) throw new Error("parentId not found: " + parentId);
-    if (typeof parent.findAll !== "function") return [];
-    scope = parent;
+  var truncated = hits.length > limit, nodes = [], breathe = uiSlicer();
+  hits = hits.slice(0, limit);
+  for (var i = 0; i < hits.length; i++) {
+    await breathe();
+    if (!hits[i].removed) nodes.push(await queryInfo(hits[i], !!id));
   }
-  if (!type && !name) {
-    // deep: every descendant (e.g. ids inside a frame); default stays direct children.
-    var allChildren = params.deep ? scope.findAll(function() { return true; }) : (scope.children || []);
-    return allChildren.slice(0, limit).map(nodeToInfo);
-  }
-  const results = scope.findAll(n => {
-    if (type && name) return n.type === type && (n.name === name || (typeof name === "string" && n.name.toLowerCase().includes(name.toLowerCase())));
-    if (type) return n.type === type;
-    return n.name === name || (typeof name === "string" && n.name.toLowerCase().includes(name.toLowerCase()));
-  });
-  return results.slice(0, limit).map(nodeToInfo);
+  return params.envelope ? { nodes: nodes, truncated: truncated, limit: limit, total: total } : nodes;
 };
 
 // ─── shared helpers ────────────────────────────────────────────────────────────
@@ -171,7 +204,7 @@ var COMMON_KEYS = [
   "layoutMode", "primaryAxisAlignItems", "counterAxisAlignItems",
   "padding", "paddingHorizontal", "paddingVertical", "paddingTop", "paddingBottom", "paddingLeft", "paddingRight",
   "itemSpacing", "clipsContent", "layoutSizingHorizontal", "layoutSizingVertical", "layoutPositioning",
-  "parentId", "insertIndex",
+  "parentId", "insertIndex", "fillVariable", "strokeVariable", "variables", "textStyle",
 ];
 var MODIFY_KEYS = new Set(COMMON_KEYS.concat(["id", "nodeId", "node_id", "targetId", "target_id", "nodeName", "node_name"]));
 var CREATE_KEYS = new Set(COMMON_KEYS.concat(["type", "characters", "strokeCap", "strokeJoin",
@@ -179,7 +212,7 @@ var CREATE_KEYS = new Set(COMMON_KEYS.concat(["type", "characters", "strokeCap",
 
 // A known key on the wrong node type would otherwise do nothing and look applied.
 var TEXT_ONLY_KEYS = ["content", "fontFamily", "fontWeight", "fontSize", "lineHeight", "textAlign", "textAlignHorizontal",
-  "textAlignVertical", "textAutoResize", "textDecoration", "textCase", "textTransform"];
+  "textAlignVertical", "textAutoResize", "textDecoration", "textCase", "textTransform", "textStyle"];
 var AUTO_LAYOUT_KEYS = ["layoutMode", "primaryAxisAlignItems", "counterAxisAlignItems", "padding", "paddingHorizontal",
   "paddingVertical", "paddingTop", "paddingBottom", "paddingLeft", "paddingRight", "itemSpacing"];
 function assertKeysFitNode(node, params) {
@@ -194,6 +227,7 @@ function buildFillsParam(fills, fillOpacity) {
   if (!Array.isArray(fills)) throw new Error("fills must be an array");
   return fills.map(function(f) {
     if (typeof f === "string") return buildFillArray(f, fillOpacity)[0];
+    if (f && f.stops) return buildFillArray(f)[0];
     if (f && typeof f.color === "string") return buildFillArray(f.color, f.opacity !== undefined ? f.opacity : fillOpacity)[0];
     return f;
   }).filter(Boolean);
@@ -324,12 +358,7 @@ async function buildText(params, width, height, fill, fontSize, fontWeight, line
   node.characters = content;
 
   var textFill = fill || params.fontColor;
-  if (textFill) {
-    node.fills = solidFill(textFill, params.fillOpacity);
-  } else if (params.fills && Array.isArray(params.fills) && params.fills.length > 0) {
-    var firstColor = params.fills[0] && params.fills[0].color;
-    if (firstColor) node.fills = buildFillArray(firstColor, params.fillOpacity);
-  }
+  if (textFill) node.fills = solidFill(textFill, params.fillOpacity);
 
   if (params.effects) applyEffects(node, params.effects);
 
@@ -417,7 +446,6 @@ function buildVector(params, width, height, fill, stroke, strokeWeight) {
 
   var node = figma.createVector();
   try {
-    node.resize(width, height);
     if (pathsArr && Array.isArray(pathsArr)) {
       node.vectorPaths = pathsArr.map(function(p) {
         var raw = typeof p === "string" ? p : p.d;
@@ -427,8 +455,8 @@ function buildVector(params, width, height, fill, stroke, strokeWeight) {
       node.vectorPaths = [{ data: normalizeSvgPath(pathData), windingRule: params.windingRule || "NONZERO" }];
     }
     // BUG-04: Figma resets bounding box to path geometry after setVectorPaths.
-    // Re-apply resize() so the node matches the requested dimensions.
-    if (width && height) node.resize(width, height);
+    // Resize only to what was asked: a path without width/height keeps its own size.
+    if (width || height) node.resize(Math.max(0.01, width || node.width), Math.max(0.01, height || node.height));
     // BUG-02: VECTOR fill now supports gradient objects (same as FRAME/RECTANGLE)
     node.fills = fill ? buildFillArray(fill, params.fillOpacity) : [];
     if (stroke) { node.strokes = solidStroke(stroke); node.strokeWeight = strokeWeight; }
@@ -494,6 +522,10 @@ handlers.create = async (params) => {
   // BUG-18/19: accept both `stroke` and `strokeColor` aliases
   var stroke = params.stroke || params.strokeColor || null;
   var warnings = [];
+  if (params.fills !== undefined && (type === "SVG" || type === "IMAGE")) throw new Error("create: " + type + " takes fill, not fills");
+  var bindings = await resolveTokenBindings(params);
+  // The bound variable supplies the colour; the stroke needs a paint to bind to.
+  if (params.strokeVariable !== undefined && !stroke && type !== "SVG") stroke = "#000000";
 
   let parent = figma.currentPage;
   if (parentId) {
@@ -546,7 +578,7 @@ handlers.create = async (params) => {
       node = buildSvg(params, width, height, fill, stroke, strokeWeight);
       break;
     case "VECTOR":
-      node = buildVector(params, width, height, fill, stroke, strokeWeight);
+      node = buildVector(params, params.width, params.height, fill, stroke, strokeWeight);
       break;
     case "IMAGE":
       node = buildImage(params, width, height, cornerRadius, stroke, strokeWeight);
@@ -573,6 +605,8 @@ handlers.create = async (params) => {
       }
     }
     applyLayoutPositioning(node, params);
+    if (params.fills !== undefined && !fill && "fills" in node) node.fills = buildFillsParam(params.fills, params.fillOpacity);
+    await applyTokenBindings(node, bindings, type === "SVG");
 
     // BUG-13/16/17/19: Re-apply TEXT sizing after appendChild — Figma auto-layout can reset
     // textAutoResize to WIDTH_AND_HEIGHT after parenting, causing the node to flash to 100x100.
@@ -625,6 +659,7 @@ handlers.modify = async (params) => {
 
   assertKnownKeys("modify", params, MODIFY_KEYS);
   assertKeysFitNode(node, params);
+  var bindings = await resolveTokenBindings(params);
   if (params.key !== undefined) node.setPluginData(NODE_KEY_DATA, String(params.key));
 
   if (params.fontColor !== undefined && params.fill === undefined) params.fill = params.fontColor;
@@ -637,8 +672,9 @@ handlers.modify = async (params) => {
   }
   // BUG-18: accept both `stroke` and `strokeColor` aliases in modify
   var modifyStroke = params.stroke !== undefined ? params.stroke : (params.strokeColor !== undefined ? params.strokeColor : undefined);
-  if (modifyStroke !== undefined && "strokes" in node) {
-    node.strokes = solidStroke(modifyStroke, params.strokeOpacity);
+  if (modifyStroke === undefined && params.strokeVariable !== undefined && node.strokes && !node.strokes.length) modifyStroke = "#000000";
+  if ("strokes" in node) {
+    if (modifyStroke !== undefined) node.strokes = solidStroke(modifyStroke, params.strokeOpacity);
     if (params.strokeWeight !== undefined) node.strokeWeight = params.strokeWeight;
     if (params.strokeAlign !== undefined) node.strokeAlign = params.strokeAlign;
     if (params.strokeDashPattern && Array.isArray(params.strokeDashPattern)) node.dashPattern = params.strokeDashPattern;
@@ -742,6 +778,7 @@ handlers.modify = async (params) => {
 
   if (params.clipsContent !== undefined && !("layoutMode" in node) && "clipsContent" in node) node.clipsContent = params.clipsContent;
 
+  await applyTokenBindings(node, bindings, false);
   applySizing(node, params);
 
   return nodeToInfo(node);

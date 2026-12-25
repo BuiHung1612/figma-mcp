@@ -532,9 +532,7 @@ handlers.get_page_nodes = async () => {
   };
 };
 
-// Exporting an unrendered node returns a blank image, so the renderer is
-// nudged with scrollAndZoomIntoView — an unwanted canvas jump for what is a
-// read operation, hence the save/restore pair around it.
+// Nudges the renderer with scrollAndZoomIntoView and returns the viewport to restore.
 function forceRenderNode(node, params) {
   var keep = !(params && params.keepViewport === false);
   var saved = null;
@@ -553,6 +551,28 @@ function restoreViewport(saved) {
     figma.viewport.center = saved.center;
     figma.viewport.zoom = saved.zoom;
   } catch(e) { /* non-fatal */ }
+}
+
+// A single-colour PNG or JPG is one short pattern repeated, so its compressed bytes take few
+// distinct values; drawn content takes nearly all of them.
+function looksBlank(bytes) {
+  if (bytes.length < 400) return true;
+  var seen = new Set(), from = Math.floor(bytes.length / 4), to = Math.floor(bytes.length * 3 / 4);
+  var step = Math.max(1, Math.floor((to - from) / 4096));
+  for (var i = from; i < to; i += step) seen.add(bytes[i]);
+  return seen.size < 96;
+}
+
+// A node Figma has not drawn yet exports blank until it is scrolled into view. Only then is
+// the canvas moved (and put back), so normal exports leave the user's view alone.
+// keepViewport: false leaves the canvas on the exported node.
+async function exportRaster(node, settings, params) {
+  if (!(params && params.keepViewport === false)) {
+    var bytes = await node.exportAsync(settings);
+    if (!looksBlank(bytes)) return bytes;
+  }
+  var saved = forceRenderNode(node, params);
+  try { return await node.exportAsync(settings); } finally { restoreViewport(saved); }
 }
 
 // Shared base64 encoder — Figma sandbox has no btoa/TextEncoder.
@@ -633,19 +653,10 @@ handlers.screenshot = async function(params) {
     return Promise.reject(new Error("[v1.2.5] No exportable node found. children=" + children.length));
   }
 
-  // BUG-05 fix: nodes created in the current session may not have been rendered yet.
-  // scrollAndZoomIntoView forces the Figma renderer to paint the node before exportAsync,
-  // preventing blank/white PNG output on freshly-created nodes. It moves the
-  // user's canvas though, so the previous viewport is restored afterwards
-  // (pass keepViewport: false to leave the canvas on the exported node).
-  var savedViewport = forceRenderNode(node, params);
-
   try {
     s = clampExportScale(node, s);
-    var bytes = await node.exportAsync({ format: "PNG", constraint: { type: "SCALE", value: s } });
-    restoreViewport(savedViewport);
+    var bytes = await exportRaster(node, { format: "PNG", constraint: { type: "SCALE", value: s } }, params);
   } catch(exportErr) {
-    restoreViewport(savedViewport);
     return Promise.reject(new Error("[v1.9.1-export] " + exportErr.message + " type=" + node.type + " id=" + node.id));
   }
 
@@ -787,16 +798,8 @@ handlers.export_image = async function(params) {
     return { base64: uint8ArrayToBase64(raw), format: kind, nodeId: node.id, nodeName: node.name, sizeBytes: raw.length, fill: true };
   }
 
-  // BUG-05 fix: same as screenshot — force render before export, then put the
-  // user's viewport back where it was.
   scale = clampExportScale(node, scale);
-  var savedViewport = forceRenderNode(node, params);
-  var bytes;
-  try {
-    bytes = await node.exportAsync({ format: format, constraint: { type: "SCALE", value: scale } });
-  } finally {
-    restoreViewport(savedViewport);
-  }
+  var bytes = await exportRaster(node, { format: format, constraint: { type: "SCALE", value: scale } }, params);
   var b64 = uint8ArrayToBase64(bytes);
 
   return {

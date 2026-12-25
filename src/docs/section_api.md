@@ -29,7 +29,10 @@ await figma.query({ type: "FRAME" })                 // all frames on current pa
 await figma.query({ name: "Sidebar" })               // by name
 await figma.query({ id: "123:456" })                 // by id
 await figma.query({ parentId: f.id, deep: true })    // every descendant (no filter = direct children only)
-// → [{ id, name, type, x, y, width, height, parentId }]
+await figma.query({ type: "TEXT", limit: 2000 })     // default limit 500
+// → [{ id, name, type, x, y, width, height, parentId, content?, fill?, component? }]
+// content = text (first 300 characters in lists, all of it by id), component = an instance's source { id, name }
+// When the limit cuts the list, the log warns and the array has .truncated === true.
 ```
 
 ---
@@ -108,7 +111,7 @@ Workaround: add `paddingBottom: 3` to the wrapper frame to visually re-center te
 
 ### VECTOR (SVG paths, arcs, curves)
 
-> ⚠️ **Known limitation:** Figma recalculates VECTOR bounding box from actual path geometry, ignoring specified `width`/`height`. For circular arcs that must align with an ELLIPSE, use `ELLIPSE` with `arcData` instead — it respects dimensions exactly.
+> Without `width`/`height` the node keeps the path's own size. With them, the path's bounding box (not its viewBox) is stretched to that size, so for circular arcs that must align with an ELLIPSE use `ELLIPSE` with `arcData`.
 
 ```js
 // Diagonal line
@@ -313,9 +316,24 @@ figma_read({ operation: "get_unmapped_components", nodeId: "89:393" })
 
 ---
 
+## Design tokens in create / render / modify
+```js
+await figma.render({ type: "FRAME", fillVariable: "surface", strokeVariable: "border", strokeWeight: 1,
+  variables: { cornerRadius: "radius-md", padding: "space-4", itemSpacing: "space-2" },  // any applyVariable field
+  layoutMode: "VERTICAL", children: [
+    { type: "TEXT", content: "Title", textStyle: "heading/md", fillVariable: "text-primary" },
+    { type: "ICON", name: "lucide:heart", size: 24, fillVariable: "accent" },             // colours the icon's vectors
+] });
+await figma.modify({ id, fillVariable: "surface-alt" });
+```
+Values are variable names or `VariableID:…` ids. An unknown name fails the call. No separate `applyVariable` / `applyTextStyle` calls are needed.
+
+---
+
 ## Prototyping & Scroll
 ```js
-// Click → navigate with Smart Animate
+// Click → navigate with Smart Animate. Replaces all interactions of the node.
+// Action types: NAVIGATE, OVERLAY, SWAP, SCROLL_TO, CHANGE_TO (with destinationId), BACK, CLOSE, URL (with url).
 await figma.setReactions({ id: btnId, reactions: [{
   trigger: { type: "ON_CLICK" },
   actions: [{ type: "NAVIGATE", destinationId: targetFrameId,

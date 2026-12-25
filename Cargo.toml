@@ -1,6 +1,6 @@
 [package]
 name = "figma-rust-mcp"
-version = "10.4.1"
+version = "10.5.0"
 edition = "2021"
 authors = ["BuiHung1612"]
 description = "High-performance Rust MCP bridge for Figma"
@@ -15,7 +15,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 clap = { version = "4.5", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-boa_engine = "0.19"
+boa_engine = "0.21"
 futures-util = "0.3"
 uuid = { version = "1.10", features = ["v4"] }
 regex = "1.10"

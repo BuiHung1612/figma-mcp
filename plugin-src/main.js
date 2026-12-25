@@ -7,17 +7,21 @@
 if (figma.ui.onmessage && figma.ui.onmessage.dispose) figma.ui.onmessage.dispose();
 var runtimeDisposed = false;
 
-// Restore saved window size if user previously resized
-figma.clientStorage.getAsync("mcp_window_size").then(function(saved) {
-  if (!runtimeDisposed && saved && saved.width && saved.height) {
-    try {
-      figma.ui.resize(
-        Math.max(260, Math.min(1000, saved.width)),
-        Math.max(200, Math.min(1200, saved.height))
-      );
-    } catch(e) {}
-  }
-}).catch(function() {});
+// Restore the saved window size, or the small bar when the user left it minimized.
+var COLLAPSED_WINDOW = { width: 220, height: 40 };
+async function restoreWindow() {
+  try {
+    var collapsed = await figma.clientStorage.getAsync("mcp_window_collapsed") === true;
+    var saved = await figma.clientStorage.getAsync("mcp_window_size");
+    if (runtimeDisposed) return;
+    if (collapsed) figma.ui.resize(COLLAPSED_WINDOW.width, COLLAPSED_WINDOW.height);
+    else if (saved && saved.width && saved.height) {
+      figma.ui.resize(Math.max(260, Math.min(1000, saved.width)), Math.max(200, Math.min(1200, saved.height)));
+    } else figma.ui.resize(340, 480);
+    figma.ui.postMessage({ type: "window-state", collapsed: collapsed });
+  } catch(e) {}
+}
+restoreWindow();
 
 // ─── UNIQUE SESSION IDENTIFIER (Multi-tab Support) ───────────────────────────
 // In Figma, figma.root.id is always "0:0" across all files. To support running
@@ -386,6 +390,7 @@ async function handlePluginRequest(request) {
 
   if (request.type === "runtime-ready") {
     figma.ui.postMessage(sessionInfo());
+    restoreWindow();
     // A new bridge session: the server marked every section stale, so all are scanned again.
     publishIndex(true).catch(function() {});
     return;
@@ -398,6 +403,12 @@ async function handlePluginRequest(request) {
     } catch (err) {
       console.error("[figma-rust-mcp dynamic] Failed to re-evaluate dynamic runtime:", err);
     }
+    return;
+  }
+
+  if (request.type === "set-collapsed") {
+    try { await figma.clientStorage.setAsync("mcp_window_collapsed", request.collapsed === true); } catch(e) {}
+    await restoreWindow();
     return;
   }
 
@@ -557,6 +568,7 @@ function isExpiredRequest(request, now) {
 var pluginRequestTail = Promise.resolve();
 figma.ui.onmessage = function(request) {
   // A hot reload must not wait behind a stuck request: it is the way out of one.
+  if (request && request.type === "yield-echo") { onYieldEcho(request.id); return; }
   if (request && request.type === "EVAL_MAIN_CODE") return handlePluginRequest(request);
   // A request waiting in this queue or running keeps the background indexer paused.
   var counted = !!(request && request.operation && !/^index_/.test(request.operation));

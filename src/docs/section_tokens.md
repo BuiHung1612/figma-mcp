@@ -100,6 +100,8 @@ await figma.modifyVariable({ variableName: "font-primary", value: "SF Pro" }); /
 
 ## applyVariable — Bind a variable to a node property
 
+For new nodes pass `fillVariable`, `strokeVariable`, `variables` and `textStyle` to `create` / `render` instead (see api).
+
 ```js
 await figma.applyVariable({ nodeId: card.id, field: "fill",         variableId: varMap["accent"] });
 await figma.applyVariable({ nodeId: card.id, field: "fill",         variableName: "accent" }); // by name
@@ -112,7 +114,7 @@ await figma.applyVariable({ nodeId: card.id, field: "fill",         variableName
 | `fill` / `stroke` | COLOR | Binds to first solid paint |
 | `opacity` | FLOAT | 0.0–1.0 |
 | `width` / `height` | FLOAT | |
-| `cornerRadius` | FLOAT | Alias → topLeftRadius |
+| `cornerRadius` / `padding` | FLOAT | All four corners / sides |
 | `topLeftRadius` / `topRightRadius` / `bottomLeftRadius` / `bottomRightRadius` | FLOAT | Individual corners |
 | `strokeWeight` | FLOAT | |
 | `itemSpacing` | FLOAT | Auto-layout gap |

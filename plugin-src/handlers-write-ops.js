@@ -60,6 +60,7 @@ function cloneIdMap(source, copy) {
 handlers.commit_undo = async function(params) {
   if (typeof figma.commitUndo === "function") figma.commitUndo();
   journalFor(params).length = 0;
+  clearLocalTokenLists();
   return { committed: true };
 };
 
@@ -74,7 +75,10 @@ handlers.find_by_key = async function(params) {
   var scope = params.parentId ? await findNodeByIdAsync(params.parentId) : figma.currentPage;
   if (!scope) throw new Error("parentId not found: " + params.parentId);
   var key = String(params.key);
-  var found = scope.findAll(function(n) { try { return n.getPluginData(NODE_KEY_DATA) === key; } catch (e) { return false; } });
+  // Figma's own index of plugin data; testing every node froze a big page for seconds.
+  var keyed = typeof scope.findAllWithCriteria === "function"
+    ? scope.findAllWithCriteria({ pluginData: { keys: [NODE_KEY_DATA] } }) : scope.findAll(function() { return true; });
+  var found = keyed.filter(function(n) { try { return n.getPluginData(NODE_KEY_DATA) === key; } catch (e) { return false; } });
   if (found.length > 1) throw new Error("byKey: " + found.length + " nodes share key \"" + key + "\": " + found.map(function(n) { return n.id; }).join(", ") + ". Pass parentId to narrow it.");
   return found.length ? nodeToInfo(found[0]) : null;
 };
@@ -93,7 +97,7 @@ var RENDER_DEPTH_LIMIT = 32, RENDER_NODE_LIMIT = 500;
 handlers.render = async function(params) {
   assertKnownKeys("render", params, new Set(["tree", "parentId", "insertIndex"]));
   if (!params.tree || typeof params.tree !== "object") throw new Error("render: tree is required");
-  var count = 0, ids = {};
+  var count = 0, ids = {}, breathe = uiSlicer();
   async function build(spec, parentId, insertIndex, depth) {
     if (depth > RENDER_DEPTH_LIMIT) throw new Error("render: tree deeper than " + RENDER_DEPTH_LIMIT);
     if (++count > RENDER_NODE_LIMIT) throw new Error("render: more than " + RENDER_NODE_LIMIT + " nodes; split the tree");
@@ -104,6 +108,7 @@ handlers.render = async function(params) {
     if (parentId) createParams.parentId = parentId;
     if (insertIndex !== undefined) createParams.insertIndex = insertIndex;
     createParams._taskId = params._taskId;
+    await breathe();
     var info = await handlers.create(createParams);
     if (spec.key !== undefined) {
       if (ids[spec.key]) throw new Error("render: duplicate key \"" + spec.key + "\"");
@@ -260,7 +265,7 @@ handlers.batch = async function(params) {
   if (!Array.isArray(operations) || !operations.length) throw new Error("Pass a non-empty operations array");
   if (operations.length > 50) throw new Error("Max 50 operations per batch");
   var mark = journalFor(params).length;
-  var results = [], completed = [];
+  var results = [], completed = [], breathe = uiSlicer();
   for (var i = 0; i < operations.length; i++) {
     var op = operations[i] || {};
     var operation = typeof op.operation === "string" ? op.operation : "";
@@ -268,6 +273,7 @@ handlers.batch = async function(params) {
     try {
       var handler = typeof resolveOperationHandler === "function" ? resolveOperationHandler(operation) : handlers[operation];
       if (!handler) throw new Error("unknown operation");
+      await breathe();
       var result = await handler(Object.assign({}, args, { _taskId: params._taskId }));
       results.push(result);
       completed.push({ index: i, operation: operation.slice(0, 128), reportedIds: batchResultIds(result) });
@@ -306,4 +312,73 @@ handlers.batch = async function(params) {
     }
   }
   return results;
+};
+
+// ── Prototyping ───────────────────────────────────────────────────────────────
+// Accepts Figma's own actions and the short form { type: "NAVIGATE", destinationId, transition }.
+var NODE_NAVIGATIONS = ["NAVIGATE", "SWAP", "OVERLAY", "SCROLL_TO", "CHANGE_TO"];
+async function prototypeAction(action) {
+  if (!action || !action.type) throw new Error("setReactions: every action needs a type (" + NODE_NAVIGATIONS.join(", ") + ", BACK, CLOSE, URL)");
+  if (NODE_NAVIGATIONS.indexOf(action.type) !== -1) action = Object.assign({}, action, { type: "NODE", navigation: action.type });
+  if (action.type !== "NODE") return action;
+  if (!action.destinationId || !(await findNodeByIdAsync(action.destinationId))) {
+    throw new Error("setReactions: destinationId not found: " + action.destinationId);
+  }
+  return Object.assign({ navigation: "NAVIGATE", transition: null, preserveScrollPosition: false }, action);
+}
+
+async function reactionNode(op, params) {
+  var id = params.id || params.nodeId;
+  if (!id) throw new Error(op + ": id is required");
+  var node = await findNodeByIdAsync(id);
+  if (!node) throw new Error(op + ": node not found: " + id);
+  if (!("reactions" in node)) throw new Error(op + ": " + node.type + " \"" + node.name + "\" does not support prototype interactions");
+  return node;
+}
+
+async function writeReactions(node, reactions) {
+  if (typeof node.setReactionsAsync === "function") await node.setReactionsAsync(reactions);
+  else node.reactions = reactions;
+  return { id: node.id, name: node.name, reactions: node.reactions };
+}
+
+// setReactions replaces every interaction of the node.
+handlers.setReactions = async function(params) {
+  assertKnownKeys("setReactions", params, new Set(["id", "nodeId", "reactions"]));
+  var node = await reactionNode("setReactions", params);
+  if (!Array.isArray(params.reactions)) throw new Error("setReactions: reactions must be an array");
+  var reactions = [];
+  for (var i = 0; i < params.reactions.length; i++) {
+    var spec = params.reactions[i] || {}, actions = spec.actions || (spec.action ? [spec.action] : []);
+    if (!spec.trigger || !spec.trigger.type) throw new Error("setReactions: every reaction needs a trigger, e.g. { type: \"ON_CLICK\" }");
+    if (!actions.length) throw new Error("setReactions: every reaction needs actions");
+    var built = [];
+    for (var j = 0; j < actions.length; j++) built.push(await prototypeAction(actions[j]));
+    reactions.push({ trigger: spec.trigger, actions: built });
+  }
+  return writeReactions(node, reactions);
+};
+
+handlers.getReactions = async function(params) {
+  var node = await reactionNode("getReactions", params);
+  return { id: node.id, name: node.name, reactions: node.reactions };
+};
+
+handlers.removeReactions = async function(params) {
+  return writeReactions(await reactionNode("removeReactions", params), []);
+};
+
+handlers.setScrollBehavior = async function(params) {
+  assertKnownKeys("setScrollBehavior", params, new Set(["id", "nodeId", "overflowDirection", "clipsContent"]));
+  var id = params.id || params.nodeId, node = id ? await findNodeByIdAsync(id) : null;
+  if (!node) throw new Error("setScrollBehavior: node not found: " + id);
+  if (!("overflowDirection" in node)) throw new Error("setScrollBehavior: " + node.type + " \"" + node.name + "\" cannot scroll; use a frame");
+  if (params.overflowDirection !== undefined) {
+    if (["NONE", "HORIZONTAL", "VERTICAL", "BOTH"].indexOf(params.overflowDirection) === -1) {
+      throw new Error("setScrollBehavior: overflowDirection must be NONE, HORIZONTAL, VERTICAL or BOTH");
+    }
+    node.overflowDirection = params.overflowDirection;
+  }
+  if (params.clipsContent !== undefined) node.clipsContent = params.clipsContent;
+  return { id: node.id, name: node.name, overflowDirection: node.overflowDirection, clipsContent: node.clipsContent };
 };

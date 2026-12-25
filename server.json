@@ -6,12 +6,12 @@
     "url": "https://github.com/BuiHung1612/figma-mcp",
     "source": "github"
   },
-  "version": "10.4.1",
+  "version": "10.5.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "figma-rust-mcp",
-      "version": "10.4.1",
+      "version": "10.5.0",
       "transport": {
         "type": "stdio"
       }

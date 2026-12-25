@@ -612,11 +612,48 @@ function rollbackJournal(params, from) {
   return removed;
 }
 
-// Yield execution back to Figma main thread loop so UI never freezes/blocks
+// Yield execution back to Figma main thread loop so UI never freezes/blocks.
+// Figma stalls timers while its window is hidden (locked screen, another tab), which would
+// hang every sliced walk. Messages are not stalled, so a yield also ends when the plugin UI
+// echoes a ping, whichever comes first.
+var yieldWaiters = new Map(), yieldSequence = 0;
 function yieldToUI(delayMs) {
   return new Promise(function(resolve) {
-    setTimeout(resolve, delayMs !== undefined ? delayMs : 0);
+    if (delayMs) { setTimeout(resolve, delayMs); return; }
+    var id = ++yieldSequence;
+    var done = function() { if (yieldWaiters.delete(id)) resolve(); };
+    yieldWaiters.set(id, done);
+    setTimeout(done, 0);
+    try { figma.ui.postMessage({ type: "yield", id: id }); } catch (e) {}
   });
+}
+function onYieldEcho(id) {
+  var done = yieldWaiters.get(id);
+  if (done) done();
+}
+
+// Long synchronous write loops call this between steps: it yields once per ~8 ms of work.
+function uiSlicer() {
+  var started = Date.now();
+  return async function() {
+    if (Date.now() - started < 8) return;
+    await yieldToUI(0);
+    started = Date.now();
+  };
+}
+
+// ── Local variables and text styles by name ───────────────────────────────────
+// Listing them is slow in a big file, and a script binds dozens by name. Figma sends no
+// event for variables, so a list lives for one script (commit_undo clears it) or 10 s, and
+// a name it lacks is looked up again before it counts as missing.
+var localTokenLists = {};
+function clearLocalTokenLists() { localTokenLists = {}; }
+async function localTokenList(kind, fresh) {
+  var cached = localTokenLists[kind];
+  if (!fresh && cached && Date.now() - cached.at < 10000) return cached.items;
+  var items = (kind === "variables" ? await figma.variables.getLocalVariablesAsync() : await figma.getLocalTextStylesAsync()) || [];
+  localTokenLists[kind] = { items: items, at: Date.now() };
+  return items;
 }
 
 // Scope this flag to synchronous traversal; never leave it changed across await.
